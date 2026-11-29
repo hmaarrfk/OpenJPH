@@ -914,6 +914,18 @@ namespace ojph {
      *  @param [in]   stripe_causal is true for stripe causal mode
      */
     //************************************************************************/
+    /** @brief Whether a codeblock's cleanup pass has under 1 bit per sample,
+     *  which is when its quads are mostly insignificant; only such
+     *  codeblocks take the paths that skip insignificant quads, which
+     *  would cost codeblocks with many significant quads a little
+     */
+    OJPH_FORCE_INLINE
+    bool cb_is_sparse(int lcup, ui32 width, ui32 height)
+    {
+      return (ui32)lcup * 8 < width * height;
+    }
+
+    //************************************************************************/
     /** @brief The state step 2 carries through a codeblock, for either of its
      *  two paths: the 16-bit path for codeblocks with mmsbp2 < 16, the 32-bit
      *  path for the others
@@ -932,6 +944,7 @@ namespace ojph {
       ui32* decoded_data;
       ui32 width, height, stride, sstr, p, mmsbp2, limit, pos;
       bool decode_all;
+      bool sparse; // see cb_is_sparse
       bool ok; // false once a sample needs more bits than the path holds
     };
 
@@ -956,6 +969,7 @@ namespace ojph {
       s.mmsbp2 = mmsbp2;
       s.pos = 0;
       s.decode_all = false;
+      s.sparse = cb_is_sparse(lcup, width, height);
       s.ok = true;
       if (use16)
       {
@@ -1225,6 +1239,68 @@ namespace ojph {
     }
 
     //************************************************************************/
+    /** @brief Whether no quad of the quad row that starts at sp has a
+     *  significant sample; sp holds a VLC entry and a u value per quad, and
+     *  a quad's significance pattern rho is in bits 4-7 of its VLC entry
+     */
+    template <ui32 fixed_width = 0>
+    OJPH_FORCE_INLINE
+    bool step2_row_is_empty(const ui16* sp, ui32 cb_width)
+    {
+      const ui32 width = fixed_width ? fixed_width : cb_width;
+      const __m256i rho = _mm256_set1_epi32(0x00F0);
+      __m256i any = _mm256_setzero_si256();
+      ui32 x = 0;
+      for (; x + 16 <= width; x += 16)
+        any = _mm256_or_si256(any, _mm256_and_si256(
+          _mm256_loadu_si256((const __m256i*)(sp + x)), rho));
+      if (!_mm256_testz_si256(any, any))
+        return false;
+      for (; x < width; x += 2)
+        if (sp[x] & 0xF0)
+          return false;
+      return true;
+    }
+
+    //************************************************************************/
+    /** @brief Step-2 for a non-initial quad row in which no quad has a
+     *  significant sample: its two rows of samples are 0, and each v_n of
+     *  the row is 2, as step2_row_prep and step2_iteration would leave them
+     */
+    template <bool use16, ui32 fixed_width = 0>
+    OJPH_FORCE_INLINE
+    void step2_empty_row(step2_state& s, ui32 y)
+    {
+      const ui32 width = fixed_width ? fixed_width : s.width;
+      ui32 *dp = s.decoded_data + y * s.stride;
+      const __m256i zero = _mm256_setzero_si256();
+      for (ui32 x = 0; x < width; x += 8) {
+        _mm256_storeu_si256((__m256i*)(dp + x), zero);
+        _mm256_storeu_si256((__m256i*)(dp + s.stride + x), zero);
+      }
+      // the last step2_iteration of a row stores v_n up to (width >> 1) + 4
+      // on the 16-bit path, and up to (width >> 1) + 2 on the 32-bit path
+      if (use16) {
+        const ui32 n = (width >> 1) + 4;
+        ui32 i = 0;
+        for (; i + 16 <= n; i += 16)
+          _mm256_storeu_si256((__m256i*)(s.v_n16 + i),
+                              _mm256_set1_epi16(2));
+        for (; i < n; ++i)
+          s.v_n16[i] = 2;
+      }
+      else {
+        const ui32 n = (width >> 1) + 2;
+        ui32 i = 0;
+        for (; i + 8 <= n; i += 8)
+          _mm256_storeu_si256((__m256i*)(s.v_n32 + i), _mm256_set1_epi32(2));
+        for (; i < n; ++i)
+          s.v_n32[i] = 2;
+      }
+      s.decode_all = false;
+    }
+
+    //************************************************************************/
     /** @brief Step-2 for a whole codeblock; a fixed_width of 0 takes the
      *  width from s
      */
@@ -1236,6 +1312,11 @@ namespace ojph {
       step2_first_row<use16, fixed_width>(s);
       for (ui32 y = 2; y < s.height && s.ok; y += 2)
       {
+        if (s.sparse && step2_row_is_empty<fixed_width>(
+              s.scratch + (y >> 1) * s.sstr, s.width)) {
+          step2_empty_row<use16, fixed_width>(s, y);
+          continue;
+        }
         step2_row_prep<use16, fixed_width>(s, y);
         if (!s.ok)
           break;
@@ -1715,7 +1796,9 @@ namespace ojph {
       ui64 vlc_val;
       ui32 vlc_off, vlc_bits;
       ui32 mel_idx, mel_avail, mel_batch;
+      bool sparse; // see cb_is_sparse
     };
+
 
     //************************************************************************/
     OJPH_FORCE_INLINE
@@ -1901,6 +1984,7 @@ namespace ojph {
      *                      the part that comes from the quad to the left
      *  @param [in,out] x is the column of the pair's first quad, in samples
      */
+    template <bool sparse>
     OJPH_FORCE_INLINE
     void step1_quad_pair(step1_buffers& b, step1_state& s, ui16* sp,
                          ui32& c_q, ui32& x, ui32 width)
@@ -1908,11 +1992,25 @@ namespace ojph {
             // decode VLC
             /////////////
 
+            step1_mel_refill(b, s);
+
+            // a pair with no context from the left or from the row above,
+            // whose two MEL events are 0, has two insignificant quads that
+            // take no VLC bits; their scratch entries are 0 already
+            if (sparse && (c_q | sp[0] | sp[2]) == 0 && x + 2 < width) {
+              ui32 i = s.mel_idx;
+              ui32 e0 = (ui32)(b.events[i >> 6] >> (i & 63)) & 1u;
+              ui32 e1 = (ui32)(b.events[(i + 1) >> 6] >> ((i + 1) & 63)) & 1u;
+              if ((e0 | e1) == 0) {
+                s.mel_idx = i + 2;
+                x += 4;
+                return;
+              }
+            }
+
             // sigma_q (nw, n, ne, nf)
             c_q |= sp[0];
             ui32 above1 = sp[2];
-
-            step1_mel_refill(b, s);
 
             // first quad
             drefill(s.vlc_val, s.vlc_bits, s.vlc_off, b.vlc_buf, b.vlc_limit);
@@ -2003,6 +2101,7 @@ namespace ojph {
         step1_buffers b;
         step1_state s;
         step1_begin(b, s, coded_data, lcup, scup);
+        s.sparse = cb_is_sparse(lcup, width, height);
         step1_initial_row(b, s, scratch, width);
 
         //non initial quad rows
@@ -2011,8 +2110,12 @@ namespace ojph {
           ui32 c_q = 0;                           // context
           ui16 *sp = scratch + (y >> 1) * sstr;   // this row of quads
           step1_above_context(sp, width, sstr);
-          for (ui32 x = 0; x < width; sp += 4)
-            step1_quad_pair(b, s, sp, c_q, x, width);
+          if (s.sparse)
+            for (ui32 x = 0; x < width; sp += 4)
+              step1_quad_pair<true>(b, s, sp, c_q, x, width);
+          else
+            for (ui32 x = 0; x < width; sp += 4)
+              step1_quad_pair<false>(b, s, sp, c_q, x, width);
           sp[0] = sp[1] = 0;
         }
     }
@@ -2221,7 +2324,7 @@ namespace ojph {
     /** @brief Step-1 for a whole codeblock, begun with step1_begin; a
      *  fixed_width of 0 takes the width from the argument
      */
-    template <ui32 fixed_width>
+    template <ui32 fixed_width, bool sparse>
     OJPH_FORCE_INLINE
     void step1_rows(step1_buffers& b, step1_state& s, ui16* scratch,
                     ui32 cb_width, ui32 height)
@@ -2235,7 +2338,7 @@ namespace ojph {
         ui16 *sp = scratch + (y >> 1) * sstr;
         step1_above_context(sp, width, sstr);
         for (ui32 x = 0; x < width; sp += 4)
-          step1_quad_pair(b, s, sp, c_q, x, width);
+          step1_quad_pair<sparse>(b, s, sp, c_q, x, width);
         sp[0] = sp[1] = 0;
       }
     }
@@ -2257,7 +2360,7 @@ namespace ojph {
      *  @param [in]     b1 holds the step-1 buffers of the next codeblock,
      *                  begun with step1_begin
      */
-    template <bool use16, ui32 fixed_width>
+    template <bool use16, ui32 fixed_width, bool sparse>
     OJPH_FORCE_INLINE
     void step2_with_step1(step2_state& s2, step1_buffers& b1,
                           step1_state& s1, ui16* next_scratch)
@@ -2273,17 +2376,25 @@ namespace ojph {
         step1_above_context(sp, width, sstr);
         // once step 2 fails, its result is false and what it goes on to
         // write is never used; reads stay within its de-stuffed buffer
-        step2_row_prep<use16, fixed_width>(s2, y);
         ui32 c_q = 0, x1 = 0;
+        if (s2.sparse && step2_row_is_empty<fixed_width>(
+              s2.scratch + (y >> 1) * sstr, width)) {
+          step2_empty_row<use16, fixed_width>(s2, y);
+          for (; x1 < width; sp += 4)
+            step1_quad_pair<sparse>(b1, s1, sp, c_q, x1, width);
+          sp[0] = sp[1] = 0;
+          continue;
+        }
+        step2_row_prep<use16, fixed_width>(s2, y);
         for (ui32 x = 0; x < width; x += step2_columns<use16>())
         {
           step2_iteration<use16>(s2, y, x);
           if (x1 < width) {
-            step1_quad_pair(b1, s1, sp, c_q, x1, width);
+            step1_quad_pair<sparse>(b1, s1, sp, c_q, x1, width);
             sp += 4;
           }
           if (use16 && x1 < width) {
-            step1_quad_pair(b1, s1, sp, c_q, x1, width);
+            step1_quad_pair<sparse>(b1, s1, sp, c_q, x1, width);
             sp += 4;
           }
         }
@@ -2383,23 +2494,42 @@ namespace ojph {
 #endif
         step1_state s1;
         step1_begin(b1, s1, cb.coded_data, lcup, scup);
+        s1.sparse = cb_is_sparse(lcup, cb.width, cb.height);
         if (pending)
         {
           bool use16 = begin_pending_step2(sstr);
-          if (cb.width == 64 && use16)
-            step2_with_step1<true, 64>(s2, b1, s1, scratch[slot]);
-          else if (cb.width == 64)
-            step2_with_step1<false, 64>(s2, b1, s1, scratch[slot]);
-          else if (use16)
-            step2_with_step1<true, 0>(s2, b1, s1, scratch[slot]);
-          else
-            step2_with_step1<false, 0>(s2, b1, s1, scratch[slot]);
+          // the step 1 loops of sparse codeblocks are their own instances,
+          // so the skip they take costs the others nothing
+          if (s1.sparse) {
+            if (cb.width == 64 && use16)
+              step2_with_step1<true, 64, true>(s2, b1, s1, scratch[slot]);
+            else if (cb.width == 64)
+              step2_with_step1<false, 64, true>(s2, b1, s1, scratch[slot]);
+            else if (use16)
+              step2_with_step1<true, 0, true>(s2, b1, s1, scratch[slot]);
+            else
+              step2_with_step1<false, 0, true>(s2, b1, s1, scratch[slot]);
+          }
+          else {
+            if (cb.width == 64 && use16)
+              step2_with_step1<true, 64, false>(s2, b1, s1, scratch[slot]);
+            else if (cb.width == 64)
+              step2_with_step1<false, 64, false>(s2, b1, s1, scratch[slot]);
+            else if (use16)
+              step2_with_step1<true, 0, false>(s2, b1, s1, scratch[slot]);
+            else
+              step2_with_step1<false, 0, false>(s2, b1, s1, scratch[slot]);
+          }
           finish_pending(true);
         }
+        else if (cb.width == 64 && s1.sparse)
+          step1_rows<64, true>(b1, s1, scratch[slot], cb.width, cb.height);
         else if (cb.width == 64)
-          step1_rows<64>(b1, s1, scratch[slot], cb.width, cb.height);
+          step1_rows<64, false>(b1, s1, scratch[slot], cb.width, cb.height);
+        else if (s1.sparse)
+          step1_rows<0, true>(b1, s1, scratch[slot], cb.width, cb.height);
         else
-          step1_rows<0>(b1, s1, scratch[slot], cb.width, cb.height);
+          step1_rows<0, false>(b1, s1, scratch[slot], cb.width, cb.height);
         pending = true;
         pi = i;
         pslot = slot;
