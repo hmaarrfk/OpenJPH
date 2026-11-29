@@ -292,30 +292,42 @@ namespace ojph {
     }
 
     //////////////////////////////////////////////////////////////////////////
-    void codeblock::decode_pair(codeblock& a, codeblock& b)
+    void codeblock::decode_row(codeblock* blocks, ui32 count)
     {
-      if (a.codeblock_functions.decode_cb32_x2 == NULL
-          || a.precision != BUF32 || b.precision != BUF32
-          || !a.has_coded_data() || !b.has_coded_data())
+      // runs of codeblocks that a run decoder can take, a few at a time
+      const ui32 batch = 32;
+      decode_cb32_args args[batch];
+      codeblock* run[batch];
+      bool results[batch];
+      ui32 n = 0;
+      auto flush = [&]() {
+        if (n == 0)
+          return;
+        run[0]->codeblock_functions.decode_cb32_many(args, n, results);
+        for (ui32 k = 0; k < n; ++k)
+          run[k]->finish_decode(results[k]);
+        n = 0;
+      };
+      for (ui32 i = 0; i < count; ++i)
       {
-        a.decode();
-        b.decode();
-        return;
+        codeblock& cb = blocks[i];
+        if (cb.codeblock_functions.decode_cb32_many == NULL
+            || cb.precision != BUF32 || !cb.has_coded_data())
+        {
+          flush();
+          cb.decode();
+          continue;
+        }
+        args[n] = {
+          cb.coded_cb->next_coded->buf + coded_cb_header::prefix_buf_size,
+          cb.buf32, cb.coded_cb->missing_msbs, cb.coded_cb->num_passes,
+          cb.coded_cb->pass_length[0], cb.coded_cb->pass_length[1],
+          cb.cb_size.w, cb.cb_size.h, cb.stride, cb.stripe_causal };
+        run[n++] = &cb;
+        if (n == batch)
+          flush();
       }
-      decode_cb32_args args_a = {
-        a.coded_cb->next_coded->buf + coded_cb_header::prefix_buf_size,
-        a.buf32, a.coded_cb->missing_msbs, a.coded_cb->num_passes,
-        a.coded_cb->pass_length[0], a.coded_cb->pass_length[1],
-        a.cb_size.w, a.cb_size.h, a.stride, a.stripe_causal };
-      decode_cb32_args args_b = {
-        b.coded_cb->next_coded->buf + coded_cb_header::prefix_buf_size,
-        b.buf32, b.coded_cb->missing_msbs, b.coded_cb->num_passes,
-        b.coded_cb->pass_length[0], b.coded_cb->pass_length[1],
-        b.cb_size.w, b.cb_size.h, b.stride, b.stripe_causal };
-      bool results[2];
-      a.codeblock_functions.decode_cb32_x2(args_a, args_b, results);
-      a.finish_decode(results[0]);
-      b.finish_decode(results[1]);
+      flush();
     }
 
     //////////////////////////////////////////////////////////////////////////

@@ -872,6 +872,338 @@ namespace ojph {
      *  @param [in]   stripe_causal is true for stripe causal mode
      */
     //************************************************************************/
+    /** @brief The state step 2 carries through a codeblock, for either of its
+     *  two paths: the 16-bit path for codeblocks with mmsbp2 < 16, the 32-bit
+     *  path for the others
+     */
+    struct step2_state
+    {
+      // the de-stuffed MagSgn segment; at most 4096 samples x 15 bits on the
+      // 16-bit path, 4096 x 32 bits on the 32-bit path
+      ui8 dbuf[4096 * 32 / 8 + 72];
+      // the 16-bit path's v_n values of the row above, and U_q of this row
+      ui16 v_n16[512 + 16];
+      ui32 u_q16[512 + 16];
+      // the 32-bit path's v_n values, followed by U_q
+      ui32 v_n32[2 * (512 + 16)];
+      ui16* scratch;
+      ui32* decoded_data;
+      ui32 width, height, stride, sstr, p, mmsbp2, limit, pos;
+      bool decode_all;
+      bool ok; // false once a sample needs more bits than the path holds
+    };
+
+    //************************************************************************/
+    /** @brief The samples one step2_iteration decodes in each of two rows */
+    template <bool use16>
+    constexpr ui32 step2_columns() { return use16 ? 8 : 4; }
+
+    //************************************************************************/
+    template <bool use16>
+    OJPH_FORCE_INLINE
+    void step2_begin(step2_state& s, ui16* scratch, ui32* decoded_data,
+                     ui8* coded_data, ui32 width, ui32 height, ui32 stride,
+                     ui32 sstr, ui32 p, ui32 mmsbp2, int lcup, int scup)
+    {
+      s.scratch = scratch;
+      s.decoded_data = decoded_data;
+      s.width = width;
+      s.height = height;
+      s.stride = stride;
+      s.sstr = sstr;
+      s.mmsbp2 = mmsbp2;
+      s.pos = 0;
+      s.decode_all = false;
+      s.ok = true;
+      if (use16)
+      {
+        // reduce bitplane by 16 because we now have 16 bits instead of 32
+        s.p = p - 16;
+#ifdef __MINGW64__
+        memset(s.v_n16, 0, sizeof(s.v_n16));
+        memset(s.u_q16, 0, sizeof(s.u_q16));
+#else
+        memset(s.v_n16 + (width >> 1) + 4, 0, 8 * sizeof(ui16));
+#endif
+        // maximum consumable MagSgn bits: 4096 samples x (mmsbp2 < 16) bits
+        s.limit = destuff_frwd<0xFF>(coded_data, lcup - scup, s.dbuf,
+                                     4096 * 15 / 8);
+      }
+      else
+      {
+        s.p = p;
+#ifdef __MINGW64__
+        memset(s.v_n32, 0, sizeof(s.v_n32));
+#else
+        memset(s.v_n32 + (width >> 1) + 2, 0, 14 * sizeof(ui32));
+#endif
+        // maximum consumable MagSgn bits: 4096 samples x (mmsbp2 <= 32) bits
+        s.limit = destuff_frwd<0xFF>(coded_data, lcup - scup, s.dbuf,
+                                     4096 * 32 / 8);
+      }
+    }
+
+    //************************************************************************/
+    /** @brief Step-2 for the initial quad row; a fixed_width of 0 takes the
+     *  width from s
+     */
+    template <bool use16, ui32 fixed_width = 0>
+    OJPH_FORCE_INLINE
+    void step2_first_row(step2_state& s)
+    {
+      const ui32 width = fixed_width ? fixed_width : s.width;
+      ui16 *sp = s.scratch;
+      ui32 *dp = s.decoded_data;
+      if (use16)
+      {
+        ui16 *vp = s.v_n16;
+        vp[0] = 2; // for easy calculation of emax
+
+        for (ui32 x = 0; x < width; x += 8, sp += 8, vp += 4, dp += 8) {
+            ////process four quads
+            __m128i inf_u_q = _mm_loadu_si128((__m128i*)sp);
+            __m128i U_q = _mm_srli_epi32(inf_u_q, 16);
+            __m128i w = _mm_cmpgt_epi32(U_q, _mm_set1_epi32((int)s.mmsbp2));
+            if (!_mm_testz_si128(w, w)) {
+                s.ok = false;
+                return;
+            }
+
+            __m128i vn = _mm_set1_epi16(2);
+            __m256i row = decode_four_quad16(inf_u_q, U_q, s.dbuf, s.limit,
+                                             s.pos, s.p, vn, false);
+
+            w = _mm_cvtsi32_si128(*(unsigned short const*)(vp));
+            _mm_storeu_si128((__m128i*)vp, _mm_or_si128(w, vn));
+
+            __m256i  w0 = _mm256_shuffle_epi8(row, _mm256_set_epi16(0x0D0C, -1, 0x0908, -1, 0x0504, -1, 0x0100, -1, 0x0D0C, -1, 0x0908, -1, 0x0504, -1, 0x0100, -1));
+            __m256i  w1 = _mm256_shuffle_epi8(row, _mm256_set_epi16(0x0F0E, -1, 0x0B0A, -1, 0x0706, -1, 0x0302, -1, 0x0F0E, -1, 0x0B0A, -1, 0x0706, -1, 0x0302, -1));
+
+            _mm256_storeu_si256((__m256i*)dp, w0);
+            _mm256_storeu_si256((__m256i*)(dp + s.stride), w1);
+        }
+      }
+      else
+      {
+        const __m256i avx_mmsbp2 = _mm256_set1_epi32((int)s.mmsbp2);
+        ui32 *vp = s.v_n32;
+        vp[0] = 2; // for easy calculation of emax
+
+        for (ui32 x = 0; x < width; x += 4, sp += 4, vp += 2, dp += 4)
+        {
+          __m128i vn = _mm_set1_epi32(2);
+
+          __m256i inf_u_q = _mm256_castsi128_si256(_mm_loadl_epi64((__m128i*)sp));
+          inf_u_q = _mm256_permutevar8x32_epi32(inf_u_q, _mm256_setr_epi32(0, 0, 0, 0, 1, 1, 1, 1));
+
+          __m256i U_q = _mm256_srli_epi32(inf_u_q, 16);
+          __m256i w = _mm256_cmpgt_epi32(U_q, avx_mmsbp2);
+          if (!_mm256_testz_si256(w, w)) {
+              s.ok = false;
+              return;
+          }
+
+          __m256i row = decode_two_quad32_avx2(inf_u_q, U_q, s.dbuf, s.limit,
+                                               s.pos, s.p, vn, false);
+          row = _mm256_permutevar8x32_epi32(row, _mm256_setr_epi32(0, 2, 4, 6, 1, 3, 5, 7));
+          _mm_store_si128((__m128i*)dp, _mm256_castsi256_si128(row));
+          _mm_store_si128((__m128i*)(dp + s.stride), _mm256_extracti128_si256(row, 0x1));
+
+          __m128i w0 = _mm_cvtsi32_si128(*(int const*)vp);
+          w0 = _mm_or_si128(w0, vn);
+          _mm_storeu_si128((__m128i*)vp, w0);
+        }
+      }
+    }
+
+    //************************************************************************/
+    /** @brief Step-2 work for a non-initial quad row that comes before its
+     *  samples: the U_q of each quad, from the row's u values and the v_n
+     *  of the row above
+     */
+    template <bool use16, ui32 fixed_width = 0>
+    OJPH_FORCE_INLINE
+    void step2_row_prep(step2_state& s, ui32 y)
+    {
+      const ui32 width = fixed_width ? fixed_width : s.width;
+      const ui32 sstr = fixed_width ? ((fixed_width + 2u) + 7u) & ~7u : s.sstr;
+      const __m256i avx_mmsbp2 = _mm256_set1_epi32((int)s.mmsbp2);
+      const __m256i avx_31 = _mm256_set1_epi32(31);
+      const __m256i avx_f0 = _mm256_set1_epi32(0xF0);
+      const __m256i avx_1 = _mm256_set1_epi32(1);
+      const __m256i avx_0 = _mm256_setzero_si256();
+      ui16* sp = s.scratch + (y >> 1) * sstr;
+      if (use16)
+      {
+        // perform 15 - count_leading_zeros(*vp) here
+        ui16 *vp = s.v_n16;
+        ui32 *vp_32 = s.u_q16;
+        for (ui32 x = 0; x <= width; x += 16, vp += 8, sp += 16, vp_32 += 8) {
+          __m128i v = _mm_loadu_si128((__m128i*)vp);
+          __m128i v_p1 = _mm_loadu_si128((__m128i*)(vp + 1));
+          v = _mm_or_si128(v, v_p1);
+
+          __m256i v_avx = _mm256_cvtepu16_epi32(v);
+          v_avx = avx2_lzcnt_epi32(v_avx);
+          v_avx = _mm256_sub_epi32(avx_31, v_avx);
+
+          __m256i inf_u_q = _mm256_loadu_si256((__m256i*)sp);
+          __m256i gamma = _mm256_and_si256(inf_u_q, avx_f0);
+          __m256i w0 = _mm256_sub_epi32(gamma, avx_1);
+          gamma = _mm256_and_si256(gamma, w0);
+          gamma = _mm256_cmpeq_epi32(gamma, avx_0);
+
+          v_avx = _mm256_andnot_si256(gamma, v_avx);
+          v_avx = _mm256_max_epi32(v_avx, avx_1);
+
+          inf_u_q = _mm256_srli_epi32(inf_u_q, 16);
+          v_avx = _mm256_add_epi32(inf_u_q, v_avx);
+
+          w0 = _mm256_cmpgt_epi32(v_avx, avx_mmsbp2);
+          if (!_mm256_testz_si256(w0, w0)) {
+              s.ok = false;
+              return;
+          }
+
+          _mm256_storeu_si256((__m256i*)vp_32, v_avx);
+        }
+        s.v_n16[0] = 2; // for easy calculation of emax
+      }
+      else
+      {
+        // perform 31 - count_leading_zeros(*vp) here
+        const int v_n_size = 512 + 16;
+        ui32 *vp = s.v_n32;
+        for (ui32 x = 0; x <= width; x += 16, vp += 8, sp += 16) {
+          __m256i v = _mm256_loadu_si256((__m256i*)vp);
+          __m256i v_p1 = _mm256_loadu_si256((__m256i*)(vp + 1));
+          v = _mm256_or_si256(v, v_p1);
+          v = avx2_lzcnt_epi32(v);
+          v = _mm256_sub_epi32(avx_31, v);
+
+          __m256i inf_u_q = _mm256_loadu_si256((__m256i*)sp);
+          __m256i gamma = _mm256_and_si256(inf_u_q, avx_f0);
+          __m256i w0 = _mm256_sub_epi32(gamma, avx_1);
+          gamma = _mm256_and_si256(gamma, w0);
+          gamma = _mm256_cmpeq_epi32(gamma, avx_0);
+
+          v = _mm256_andnot_si256(gamma, v);
+          v = _mm256_max_epi32(v, avx_1);
+
+          inf_u_q = _mm256_srli_epi32(inf_u_q, 16);
+          v = _mm256_add_epi32(inf_u_q, v);
+
+          w0 = _mm256_cmpgt_epi32(v, avx_mmsbp2);
+          if (!_mm256_testz_si256(w0, w0)) {
+              s.ok = false;
+              return;
+          }
+
+          _mm256_storeu_si256((__m256i*)(vp + v_n_size), v);
+        }
+        s.v_n32[0] = 2; // for easy calculation of emax
+      }
+      s.decode_all = false;
+    }
+
+    //************************************************************************/
+    /** @brief Step-2 for the quads of a non-initial quad row that start at
+     *  column x: four quads on the 16-bit path, two on the 32-bit path
+     */
+    template <bool use16>
+    OJPH_FORCE_INLINE
+    void step2_iteration(step2_state& s, ui32 y, ui32 x)
+    {
+      ui16 *sp = s.scratch + (y >> 1) * s.sstr + x;
+      ui32 *dp = s.decoded_data + y * s.stride + x;
+      if (use16)
+      {
+        ui16 *vp = s.v_n16 + (x >> 1);
+        ui32 *vp_32 = s.u_q16 + (x >> 1);
+        // decoding quads with no significant samples gives zeros, and
+        // decides nothing; so, when any of the next eight quads has
+        // significant samples, decode both quad quartets without
+        // checking, which is easier to predict than a check per quartet
+        if ((x & 8) == 0) {
+          __m256i q = _mm256_loadu_si256((__m256i*)sp);
+          s.decode_all = !_mm256_testz_si256(q, _mm256_set1_epi32(0xFFF0));
+        }
+
+        ////process four quads
+        __m128i inf_u_q = _mm_loadu_si128((__m128i*)sp);
+        __m128i U_q = _mm_loadu_si128((__m128i*)vp_32);
+
+        __m128i vn = _mm_set1_epi16(2);
+        __m256i row = decode_four_quad16(inf_u_q, U_q, s.dbuf, s.limit, s.pos,
+                                         s.p, vn, s.decode_all);
+
+        __m128i w = _mm_cvtsi32_si128(*(unsigned short const*)(vp));
+        _mm_storeu_si128((__m128i*)vp, _mm_or_si128(w, vn));
+
+        __m256i  w0 = _mm256_shuffle_epi8(row, _mm256_set_epi16(0x0D0C, -1, 0x0908, -1, 0x0504, -1, 0x0100, -1, 0x0D0C, -1, 0x0908, -1, 0x0504, -1, 0x0100, -1));
+        __m256i  w1 = _mm256_shuffle_epi8(row, _mm256_set_epi16(0x0F0E, -1, 0x0B0A, -1, 0x0706, -1, 0x0302, -1, 0x0F0E, -1, 0x0B0A, -1, 0x0706, -1, 0x0302, -1));
+
+        _mm256_storeu_si256((__m256i*)dp, w0);
+        _mm256_storeu_si256((__m256i*)(dp + s.stride), w1);
+      }
+      else
+      {
+        const int v_n_size = 512 + 16;
+        ui32 *vp = s.v_n32 + (x >> 1);
+        // decoding a pair of quads with no significant samples gives
+        // zeros, and decides nothing; so, when any of the next four
+        // quads has significant samples, decode both pairs without
+        // checking, which is easier to predict than a check per pair
+        if ((x & 4) == 0) {
+          ui64 qa, qb;
+          memcpy(&qa, sp, 8);
+          memcpy(&qb, sp + 4, 8);
+          s.decode_all = ((qa | qb) & 0x0000FFF00000FFF0ull) != 0;
+        }
+
+        //process two quads
+        __m128i vn = _mm_set1_epi32(2);
+
+        __m256i inf_u_q = _mm256_castsi128_si256(_mm_loadl_epi64((__m128i*)sp));
+        inf_u_q = _mm256_permutevar8x32_epi32(inf_u_q, _mm256_setr_epi32(0, 0, 0, 0, 1, 1, 1, 1));
+
+        __m256i U_q = _mm256_castsi128_si256(_mm_loadl_epi64((__m128i*)(vp + v_n_size)));
+        U_q = _mm256_permutevar8x32_epi32(U_q, _mm256_setr_epi32(0, 0, 0, 0, 1, 1, 1, 1));
+
+        __m256i row = decode_two_quad32_avx2(inf_u_q, U_q, s.dbuf, s.limit,
+                                             s.pos, s.p, vn, s.decode_all);
+        row = _mm256_permutevar8x32_epi32(row, _mm256_setr_epi32(0, 2, 4, 6, 1, 3, 5, 7));
+        _mm_store_si128((__m128i*)dp, _mm256_castsi256_si128(row));
+        _mm_store_si128((__m128i*)(dp + s.stride), _mm256_extracti128_si256(row, 0x1));
+
+        __m128i w0 = _mm_cvtsi32_si128(*(int const*)vp);
+        w0 = _mm_or_si128(w0, vn);
+        _mm_storeu_si128((__m128i*)vp, w0);
+      }
+    }
+
+    //************************************************************************/
+    /** @brief Step-2 for a whole codeblock; a fixed_width of 0 takes the
+     *  width from s
+     */
+    template <bool use16, ui32 fixed_width = 0>
+    OJPH_FORCE_INLINE
+    bool step2_decode(step2_state& s)
+    {
+      const ui32 width = fixed_width ? fixed_width : s.width;
+      step2_first_row<use16, fixed_width>(s);
+      for (ui32 y = 2; y < s.height && s.ok; y += 2)
+      {
+        step2_row_prep<use16, fixed_width>(s, y);
+        if (!s.ok)
+          break;
+        for (ui32 x = 0; x < width; x += step2_columns<use16>())
+          step2_iteration<use16>(s, y, x);
+      }
+      return s.ok;
+    }
+
+    //************************************************************************/
     /** @brief Step-2 MagSgn decode for the 16-bit (4-quad) path.
      *
      *  Outlined into its own function so that decode_four_quad16 can be
@@ -886,132 +1218,10 @@ namespace ojph {
                                ui32 stride, ui32 sstr, ui32 p, ui32 mmsbp2,
                                int lcup, int scup)
     {
-        // reduce bitplane by 16 because we now have 16 bits instead of 32
-        p -= 16;
-
-        const int v_n_size = 512 + 16;
-#ifdef __MINGW64__
-        ui16 v_n_scratch[v_n_size] = {0};
-        ui32 v_n_scratch_32[v_n_size] = {0};
-#else
-        ui16 v_n_scratch[v_n_size];
-        memset(v_n_scratch + (width >> 1) + 4, 0, 8 * sizeof(ui16));
-        ui32 v_n_scratch_32[v_n_size];
-#endif
-
-        // maximum consumable MagSgn bits: 4096 samples x (mmsbp2 < 16) bits
-        const ui32 dbuf_cap = 4096 * 15 / 8;
-        ui8 dbuf[dbuf_cap + 72];
-        ui32 limit = destuff_frwd<0xFF>(coded_data, lcup - scup, dbuf, dbuf_cap);
-        ui32 pos = 0;
-
-        {
-          ui16 *sp = scratch;
-          ui16 *vp = v_n_scratch;
-          ui32 *dp = decoded_data;
-          vp[0] = 2; // for easy calculation of emax
-
-          for (ui32 x = 0; x < width; x += 8, sp += 8, vp += 4, dp += 8) {
-              ////process four quads
-              __m128i inf_u_q = _mm_loadu_si128((__m128i*)sp);
-              __m128i U_q = _mm_srli_epi32(inf_u_q, 16);
-              __m128i w = _mm_cmpgt_epi32(U_q, _mm_set1_epi32((int)mmsbp2));
-              if (!_mm_testz_si128(w, w)) {
-                  return false;
-              }
-
-              __m128i vn = _mm_set1_epi16(2);
-              __m256i row = decode_four_quad16(inf_u_q, U_q, dbuf, limit, pos, p, vn, false);
-
-              w = _mm_cvtsi32_si128(*(unsigned short const*)(vp));
-              _mm_storeu_si128((__m128i*)vp, _mm_or_si128(w, vn));
-
-              __m256i  w0 = _mm256_shuffle_epi8(row, _mm256_set_epi16(0x0D0C, -1, 0x0908, -1, 0x0504, -1, 0x0100, -1, 0x0D0C, -1, 0x0908, -1, 0x0504, -1, 0x0100, -1));
-              __m256i  w1 = _mm256_shuffle_epi8(row, _mm256_set_epi16(0x0F0E, -1, 0x0B0A, -1, 0x0706, -1, 0x0302, -1, 0x0F0E, -1, 0x0B0A, -1, 0x0706, -1, 0x0302, -1));
-
-              _mm256_storeu_si256((__m256i*)dp, w0);
-              _mm256_storeu_si256((__m256i*)(dp + stride), w1);
-          }
-        }
-
-        for (ui32 y = 2; y < height; y += 2) {
-          {
-            // perform 15 - count_leading_zeros(*vp) here
-            ui16 *vp = v_n_scratch;
-            ui32 *vp_32 = v_n_scratch_32;
-
-            ui16* sp = scratch + (y >> 1) * sstr;
-            const __m256i avx_mmsbp2 = _mm256_set1_epi32((int)mmsbp2);
-            const __m256i avx_31 = _mm256_set1_epi32(31);
-            const __m256i avx_f0 = _mm256_set1_epi32(0xF0);
-            const __m256i avx_1 = _mm256_set1_epi32(1);
-            const __m256i avx_0 = _mm256_setzero_si256();
-
-            for (ui32 x = 0; x <= width; x += 16, vp += 8, sp += 16, vp_32 += 8) {
-              __m128i v = _mm_loadu_si128((__m128i*)vp);
-              __m128i v_p1 = _mm_loadu_si128((__m128i*)(vp + 1));
-              v = _mm_or_si128(v, v_p1);
-
-              __m256i v_avx = _mm256_cvtepu16_epi32(v);
-              v_avx = avx2_lzcnt_epi32(v_avx);
-              v_avx = _mm256_sub_epi32(avx_31, v_avx);
-
-              __m256i inf_u_q = _mm256_loadu_si256((__m256i*)sp);
-              __m256i gamma = _mm256_and_si256(inf_u_q, avx_f0);
-              __m256i w0 = _mm256_sub_epi32(gamma, avx_1);
-              gamma = _mm256_and_si256(gamma, w0);
-              gamma = _mm256_cmpeq_epi32(gamma, avx_0);
-
-              v_avx = _mm256_andnot_si256(gamma, v_avx);
-              v_avx = _mm256_max_epi32(v_avx, avx_1);
-
-              inf_u_q = _mm256_srli_epi32(inf_u_q, 16);
-              v_avx = _mm256_add_epi32(inf_u_q, v_avx);
-
-              w0 = _mm256_cmpgt_epi32(v_avx, avx_mmsbp2);
-              if (!_mm256_testz_si256(w0, w0)) {
-                  return false;
-              }
-
-              _mm256_storeu_si256((__m256i*)vp_32, v_avx);
-            }
-          }
-
-          ui16 *vp = v_n_scratch;
-          ui32* vp_32 = v_n_scratch_32;
-          ui16 *sp = scratch + (y >> 1) * sstr;
-          ui32 *dp = decoded_data + y * stride;
-          vp[0] = 2; // for easy calculation of emax
-
-          bool decode_all = false;
-          for (ui32 x = 0; x < width; x += 8, sp += 8, vp += 4, dp += 8, vp_32 += 4) {
-            // decoding quads with no significant samples gives zeros, and
-            // decides nothing; so, when any of the next eight quads has
-            // significant samples, decode both quad quartets without
-            // checking, which is easier to predict than a check per quartet
-            if ((x & 8) == 0) {
-              __m256i q = _mm256_loadu_si256((__m256i*)sp);
-              decode_all = !_mm256_testz_si256(q, _mm256_set1_epi32(0xFFF0));
-            }
-
-            ////process four quads
-              __m128i inf_u_q = _mm_loadu_si128((__m128i*)sp);
-              __m128i U_q = _mm_loadu_si128((__m128i*)vp_32);
-
-            __m128i vn = _mm_set1_epi16(2);
-            __m256i row = decode_four_quad16(inf_u_q, U_q, dbuf, limit, pos, p, vn, decode_all);
-
-            __m128i w = _mm_cvtsi32_si128(*(unsigned short const*)(vp));
-            _mm_storeu_si128((__m128i*)vp, _mm_or_si128(w, vn));
-
-            __m256i  w0 = _mm256_shuffle_epi8(row, _mm256_set_epi16(0x0D0C, -1, 0x0908, -1, 0x0504, -1, 0x0100, -1, 0x0D0C, -1, 0x0908, -1, 0x0504, -1, 0x0100, -1));
-            __m256i  w1 = _mm256_shuffle_epi8(row, _mm256_set_epi16(0x0F0E, -1, 0x0B0A, -1, 0x0706, -1, 0x0302, -1, 0x0F0E, -1, 0x0B0A, -1, 0x0706, -1, 0x0302, -1));
-
-            _mm256_storeu_si256((__m256i*)dp, w0);
-            _mm256_storeu_si256((__m256i*)(dp + stride), w1);
-          }
-        }
-        return true;
+      step2_state s;
+      step2_begin<true>(s, scratch, decoded_data, coded_data, width, height,
+                        stride, sstr, p, mmsbp2, lcup, scup);
+      return step2_decode<true>(s);
     }
 
     //************************************************************************/
@@ -1028,130 +1238,10 @@ namespace ojph {
                                ui32 stride, ui32 sstr, ui32 p, ui32 mmsbp2,
                                int lcup, int scup)
     {
-        const int v_n_size = 512 + 16;
-#ifdef __MINGW64__
-        ui32 v_n_scratch[2 * v_n_size] = {0};
-#else
-        ui32 v_n_scratch[2 * v_n_size];
-        memset(v_n_scratch + (width >> 1) + 2, 0, 14 * sizeof(ui32));
-#endif
-
-        // maximum consumable MagSgn bits: 4096 samples x (mmsbp2 <= 32) bits
-        const ui32 dbuf_cap = 4096 * 32 / 8;
-        ui8 dbuf[dbuf_cap + 72];
-        ui32 limit = destuff_frwd<0xFF>(coded_data, lcup - scup, dbuf, dbuf_cap);
-        ui32 pos = 0;
-
-        const __m256i avx_mmsbp2 = _mm256_set1_epi32((int)mmsbp2);
-
-        {
-          ui16 *sp = scratch;
-          ui32 *vp = v_n_scratch;
-          ui32 *dp = decoded_data;
-          vp[0] = 2; // for easy calculation of emax
-
-          for (ui32 x = 0; x < width; x += 4, sp += 4, vp += 2, dp += 4)
-          {
-            __m128i vn = _mm_set1_epi32(2);
-
-            __m256i inf_u_q = _mm256_castsi128_si256(_mm_loadl_epi64((__m128i*)sp));
-            inf_u_q = _mm256_permutevar8x32_epi32(inf_u_q, _mm256_setr_epi32(0, 0, 0, 0, 1, 1, 1, 1));
-
-            __m256i U_q = _mm256_srli_epi32(inf_u_q, 16);
-            __m256i w = _mm256_cmpgt_epi32(U_q, avx_mmsbp2);
-            if (!_mm256_testz_si256(w, w)) {
-                return false;
-            }
-
-            __m256i row = decode_two_quad32_avx2(inf_u_q, U_q, dbuf, limit, pos, p, vn, false);
-            row = _mm256_permutevar8x32_epi32(row, _mm256_setr_epi32(0, 2, 4, 6, 1, 3, 5, 7));
-            _mm_store_si128((__m128i*)dp, _mm256_castsi256_si128(row));
-            _mm_store_si128((__m128i*)(dp + stride), _mm256_extracti128_si256(row, 0x1));
-
-            __m128i w0 = _mm_cvtsi32_si128(*(int const*)vp);
-            w0 = _mm_or_si128(w0, vn);
-            _mm_storeu_si128((__m128i*)vp, w0);
-          }
-        }
-
-        for (ui32 y = 2; y < height; y += 2)
-        {
-          {
-            // perform 31 - count_leading_zeros(*vp) here
-            ui32 *vp = v_n_scratch;
-            ui16* sp = scratch + (y >> 1) * sstr;
-
-            const __m256i avx_31 = _mm256_set1_epi32(31);
-            const __m256i avx_f0 = _mm256_set1_epi32(0xF0);
-            const __m256i avx_1 = _mm256_set1_epi32(1);
-            const __m256i avx_0 = _mm256_setzero_si256();
-
-            for (ui32 x = 0; x <= width; x += 16, vp += 8, sp += 16) {
-              __m256i v = _mm256_loadu_si256((__m256i*)vp);
-              __m256i v_p1 = _mm256_loadu_si256((__m256i*)(vp + 1));
-              v = _mm256_or_si256(v, v_p1);
-              v = avx2_lzcnt_epi32(v);
-              v = _mm256_sub_epi32(avx_31, v);
-
-              __m256i inf_u_q = _mm256_loadu_si256((__m256i*)sp);
-              __m256i gamma = _mm256_and_si256(inf_u_q, avx_f0);
-              __m256i w0 = _mm256_sub_epi32(gamma, avx_1);
-              gamma = _mm256_and_si256(gamma, w0);
-              gamma = _mm256_cmpeq_epi32(gamma, avx_0);
-
-              v = _mm256_andnot_si256(gamma, v);
-              v = _mm256_max_epi32(v, avx_1);
-
-              inf_u_q = _mm256_srli_epi32(inf_u_q, 16);
-              v = _mm256_add_epi32(inf_u_q, v);
-
-              w0 = _mm256_cmpgt_epi32(v, avx_mmsbp2);
-              if (!_mm256_testz_si256(w0, w0)) {
-                  return false;
-              }
-
-              _mm256_storeu_si256((__m256i*)(vp + v_n_size), v);
-            }
-          }
-
-          ui32 *vp = v_n_scratch;
-          ui16 *sp = scratch + (y >> 1) * sstr;
-          ui32 *dp = decoded_data + y * stride;
-          vp[0] = 2; // for easy calculation of emax
-
-          bool decode_all = false;
-          for (ui32 x = 0; x < width; x += 4, sp += 4, vp += 2, dp += 4) {
-            // decoding a pair of quads with no significant samples gives
-            // zeros, and decides nothing; so, when any of the next four
-            // quads has significant samples, decode both pairs without
-            // checking, which is easier to predict than a check per pair
-            if ((x & 4) == 0) {
-              ui64 qa, qb;
-              memcpy(&qa, sp, 8);
-              memcpy(&qb, sp + 4, 8);
-              decode_all = ((qa | qb) & 0x0000FFF00000FFF0ull) != 0;
-            }
-
-            //process two quads
-            __m128i vn = _mm_set1_epi32(2);
-
-            __m256i inf_u_q = _mm256_castsi128_si256(_mm_loadl_epi64((__m128i*)sp));
-            inf_u_q = _mm256_permutevar8x32_epi32(inf_u_q, _mm256_setr_epi32(0, 0, 0, 0, 1, 1, 1, 1));
-
-            __m256i U_q = _mm256_castsi128_si256(_mm_loadl_epi64((__m128i*)(vp + v_n_size)));
-            U_q = _mm256_permutevar8x32_epi32(U_q, _mm256_setr_epi32(0, 0, 0, 0, 1, 1, 1, 1));
-
-            __m256i row = decode_two_quad32_avx2(inf_u_q, U_q, dbuf, limit, pos, p, vn, decode_all);
-            row = _mm256_permutevar8x32_epi32(row, _mm256_setr_epi32(0, 2, 4, 6, 1, 3, 5, 7));
-            _mm_store_si128((__m128i*)dp, _mm256_castsi256_si128(row));
-            _mm_store_si128((__m128i*)(dp + stride), _mm256_extracti128_si256(row, 0x1));
-
-            __m128i w0 = _mm_cvtsi32_si128(*(int const*)vp);
-            w0 = _mm_or_si128(w0, vn);
-            _mm_storeu_si128((__m128i*)vp, w0);
-          }
-        }
-        return true;
+      step2_state s;
+      step2_begin<false>(s, scratch, decoded_data, coded_data, width, height,
+                         stride, sstr, p, mmsbp2, lcup, scup);
+      return step2_decode<false>(s);
     }
 
     //************************************************************************/
@@ -1886,47 +1976,6 @@ namespace ojph {
     }
 
     //************************************************************************/
-    /** @brief Step-1 for two codeblocks of the same size at once
-     *
-     *  Each codeblock's step 1 is one serial chain of table lookups, too
-     *  short of independent work to keep the core busy; decoding two
-     *  codeblocks in the same loop gives it a second chain to overlap with
-     *  the first.  The scratch each codeblock gets is the same as from
-     *  decode_cb_step1_vlc.
-     */
-    OJPH_NO_INLINE
-    void decode_cb_step1_vlc_x2(ui16* scratch_a, ui8* coded_a, int lcup_a,
-                                int scup_a, ui16* scratch_b, ui8* coded_b,
-                                int lcup_b, int scup_b, ui32 width,
-                                ui32 height, ui32 sstr)
-    {
-        step1_buffers ba, bb;
-        step1_state sa, sb;
-        step1_begin(ba, sa, coded_a, lcup_a, scup_a);
-        step1_begin(bb, sb, coded_b, lcup_b, scup_b);
-        step1_initial_row(ba, sa, scratch_a, width);
-        step1_initial_row(bb, sb, scratch_b, width);
-
-        for (ui32 y = 2; y < height; y += 2)
-        {
-          ui32 c_a = 0, c_b = 0, x_a = 0, x_b = 0;
-          ui16 *sp_a = scratch_a + (y >> 1) * sstr;
-          ui16 *sp_b = scratch_b + (y >> 1) * sstr;
-          step1_above_context(sp_a, width, sstr);
-          step1_above_context(sp_b, width, sstr);
-          while (x_a < width)
-          {
-            step1_quad_pair(ba, sa, sp_a, c_a, x_a, width);
-            step1_quad_pair(bb, sb, sp_b, c_b, x_b, width);
-            sp_a += 4;
-            sp_b += 4;
-          }
-          sp_a[0] = sp_a[1] = 0;
-          sp_b[0] = sp_b[1] = 0;
-        }
-    }
-
-    //************************************************************************/
     /** @brief Clears the part of the scratch that step 1 and step 2 read
      *  before they write it
      */
@@ -2109,11 +2158,11 @@ namespace ojph {
     }
 
     //************************************************************************/
-    /** @brief Whether a codeblock can take the two-codeblock path, which
-     *  leaves out the cases ojph_decode_codeblock_avx2 warns about or
+    /** @brief Whether a codeblock can take the path that overlaps codeblocks,
+     *  which leaves out the cases ojph_decode_codeblock_avx2 warns about or
      *  rejects; it also finds the codeblock's lcup and scup
      */
-    static bool cb_pairable(const decode_cb32_args& cb, int& lcup, int& scup)
+    static bool cb_chainable(const decode_cb32_args& cb, int& lcup, int& scup)
     {
       if (cb.num_passes == 0 || cb.num_passes > 3)
         return false;
@@ -2127,46 +2176,189 @@ namespace ojph {
     }
 
     //************************************************************************/
-    void ojph_decode_codeblock_avx2_x2(const decode_cb32_args& a,
-                                       const decode_cb32_args& b,
-                                       bool results[2])
+    /** @brief Step-1 for a whole codeblock, begun with step1_begin; a
+     *  fixed_width of 0 takes the width from the argument
+     */
+    template <ui32 fixed_width>
+    OJPH_FORCE_INLINE
+    void step1_rows(step1_buffers& b, step1_state& s, ui16* scratch,
+                    ui32 cb_width, ui32 height)
     {
-      int lcup_a, scup_a, lcup_b, scup_b;
-      if (a.width != b.width || a.height != b.height
-          || !cb_pairable(a, lcup_a, scup_a)
-          || !cb_pairable(b, lcup_b, scup_b))
+      const ui32 width = fixed_width ? fixed_width : cb_width;
+      const ui32 sstr = ((width + 2u) + 7u) & ~7u;
+      step1_initial_row(b, s, scratch, width);
+      for (ui32 y = 2; y < height; y += 2)
       {
-        results[0] = ojph_decode_codeblock_avx2(a.coded_data,
-          a.decoded_data, a.missing_msbs, a.num_passes, a.lengths1,
-          a.lengths2, a.width, a.height, a.stride, a.stripe_causal);
-        results[1] = ojph_decode_codeblock_avx2(b.coded_data,
-          b.decoded_data, b.missing_msbs, b.num_passes, b.lengths1,
-          b.lengths2, b.width, b.height, b.stride, b.stripe_causal);
-        return;
+        ui32 c_q = 0;
+        ui16 *sp = scratch + (y >> 1) * sstr;
+        step1_above_context(sp, width, sstr);
+        for (ui32 x = 0; x < width; sp += 4)
+          step1_quad_pair(b, s, sp, c_q, x, width);
+        sp[0] = sp[1] = 0;
       }
+    }
 
-      ui32 sstr = ((a.width + 2u) + 7u) & ~7u; // multiples of 8
+    //************************************************************************/
+    /** @brief Step-2 of one codeblock, with step-1 of the next, of the same
+     *  size, in the same loop
+     *
+     *  Step 1 is a serial chain of scalar table lookups; step 2 is vector
+     *  work bounded by shuffles; a core runs the two side by side when they
+     *  come in the same loop, two quad pairs of step 1 for each four quads
+     *  of step 2 (one for each two on the 32-bit path).
+     *
+     *  The width is a template argument for the common 64-sample width,
+     *  which leaves the loop the registers its bounds and offsets would
+     *  take; a width of 0 takes it from s2.
+     *
+     *  @param [in,out] s2 holds the step-2 state of the codeblock begun
+     *  @param [in]     b1 holds the step-1 buffers of the next codeblock,
+     *                  begun with step1_begin
+     */
+    template <bool use16, ui32 fixed_width>
+    OJPH_FORCE_INLINE
+    void step2_with_step1(step2_state& s2, step1_buffers& b1,
+                          step1_state& s1, ui16* next_scratch)
+    {
+      const ui32 width = fixed_width ? fixed_width : s2.width;
+      const ui32 height = s2.height;
+      const ui32 sstr = fixed_width ? ((fixed_width + 2u) + 7u) & ~7u : s2.sstr;
+      step1_initial_row(b1, s1, next_scratch, width);
+      step2_first_row<use16, fixed_width>(s2);
+      for (ui32 y = 2; y < height; y += 2)
+      {
+        ui16 *sp = next_scratch + (y >> 1) * sstr;
+        step1_above_context(sp, width, sstr);
+        // once step 2 fails, its result is false and what it goes on to
+        // write is never used; reads stay within its de-stuffed buffer
+        step2_row_prep<use16, fixed_width>(s2, y);
+        ui32 c_q = 0, x1 = 0;
+        for (ui32 x = 0; x < width; x += step2_columns<use16>())
+        {
+          step2_iteration<use16>(s2, y, x);
+          if (x1 < width) {
+            step1_quad_pair(b1, s1, sp, c_q, x1, width);
+            sp += 4;
+          }
+          if (use16 && x1 < width) {
+            step1_quad_pair(b1, s1, sp, c_q, x1, width);
+            sp += 4;
+          }
+        }
+        sp[0] = sp[1] = 0;
+      }
+    }
+
+    //************************************************************************/
+    void ojph_decode_codeblocks_avx2(const decode_cb32_args* cbs, ui32 count,
+                                     bool* results)
+    {
+      // the scratch of the codeblock whose step 1 is done and step 2 is not,
+      // and the scratch of the next
 #ifdef __MINGW64__
-      ui16 scratch_a[8 * 513] = {0};
-      ui16 scratch_b[8 * 513] = {0};
+      ui16 scratch[2][8 * 513] = {{0}};
 #else
-      ui16 scratch_a[8 * 513];
-      ui16 scratch_b[8 * 513];
-      step1_zero_scratch(scratch_a, a.height, sstr);
-      step1_zero_scratch(scratch_b, b.height, sstr);
+      ui16 scratch[2][8 * 513];
 #endif
-      assert((a.stride & 0x3) == 0 && (b.stride & 0x3) == 0);
+      step1_buffers b1;
+      step2_state s2;
 
-      decode_cb_step1_vlc_x2(scratch_a, a.coded_data, lcup_a, scup_a,
-                             scratch_b, b.coded_data, lcup_b, scup_b,
-                             a.width, a.height, sstr);
+      // the codeblock whose step 1 is done and step 2 is not, if any
+      bool pending = false;
+      ui32 pi = 0, pslot = 0;
+      int plcup = 0, pscup = 0;
 
-      results[0] = decode_cb_after_step1(scratch_a, a.decoded_data,
-        a.coded_data, a.missing_msbs, a.num_passes, a.lengths1, a.lengths2,
-        a.width, a.height, a.stride, sstr, lcup_a, scup_a, a.stripe_causal);
-      results[1] = decode_cb_after_step1(scratch_b, b.decoded_data,
-        b.coded_data, b.missing_msbs, b.num_passes, b.lengths1, b.lengths2,
-        b.width, b.height, b.stride, sstr, lcup_b, scup_b, b.stripe_causal);
+      auto begin_pending_step2 = [&](ui32 sstr) -> bool {
+        const decode_cb32_args& cb = cbs[pi];
+        bool use16 = cb.missing_msbs + 2 < 16;
+        if (use16)
+          step2_begin<true>(s2, scratch[pslot], cb.decoded_data, cb.coded_data,
+                            cb.width, cb.height, cb.stride, sstr,
+                            30 - cb.missing_msbs, cb.missing_msbs + 2,
+                            plcup, pscup);
+        else
+          step2_begin<false>(s2, scratch[pslot], cb.decoded_data, cb.coded_data,
+                             cb.width, cb.height, cb.stride, sstr,
+                             30 - cb.missing_msbs, cb.missing_msbs + 2,
+                             plcup, pscup);
+        return use16;
+      };
+      auto finish_pending = [&](bool step2_done) {
+        const decode_cb32_args& cb = cbs[pi];
+        ui32 sstr = ((cb.width + 2u) + 7u) & ~7u;
+        if (!step2_done) {
+          bool use16 = begin_pending_step2(sstr);
+          if (cb.width == 64 && use16)
+            step2_decode<true, 64>(s2);
+          else if (cb.width == 64)
+            step2_decode<false, 64>(s2);
+          else if (use16)
+            step2_decode<true>(s2);
+          else
+            step2_decode<false>(s2);
+        }
+        results[pi] = s2.ok;
+        if (s2.ok && cb.num_passes > 1)
+          decode_cb_spp_mrp(scratch[pslot], cb.decoded_data, cb.coded_data,
+                            cb.width, cb.height, cb.stride, sstr,
+                            30 - cb.missing_msbs, cb.num_passes, cb.lengths1,
+                            cb.lengths2, cb.stripe_causal);
+        pending = false;
+      };
+
+      for (ui32 i = 0; i < count; ++i)
+      {
+        const decode_cb32_args& cb = cbs[i];
+        assert((cb.stride & 0x3) == 0);
+        int lcup, scup;
+        if (!cb_chainable(cb, lcup, scup))
+        {
+          if (pending)
+            finish_pending(false);
+          results[i] = ojph_decode_codeblock_avx2(cb.coded_data,
+            cb.decoded_data, cb.missing_msbs, cb.num_passes, cb.lengths1,
+            cb.lengths2, cb.width, cb.height, cb.stride, cb.stripe_causal);
+          continue;
+        }
+
+        ui32 sstr = ((cb.width + 2u) + 7u) & ~7u; // multiples of 8
+        if (pending && (cbs[pi].width != cb.width
+                        || cbs[pi].height != cb.height))
+          finish_pending(false);
+
+        ui32 slot = pending ? 1 - pslot : 0;
+#ifndef __MINGW64__
+        step1_zero_scratch(scratch[slot], cb.height, sstr);
+#else
+        memset(scratch[slot], 0, sizeof(scratch[slot]));
+#endif
+        step1_state s1;
+        step1_begin(b1, s1, cb.coded_data, lcup, scup);
+        if (pending)
+        {
+          bool use16 = begin_pending_step2(sstr);
+          if (cb.width == 64 && use16)
+            step2_with_step1<true, 64>(s2, b1, s1, scratch[slot]);
+          else if (cb.width == 64)
+            step2_with_step1<false, 64>(s2, b1, s1, scratch[slot]);
+          else if (use16)
+            step2_with_step1<true, 0>(s2, b1, s1, scratch[slot]);
+          else
+            step2_with_step1<false, 0>(s2, b1, s1, scratch[slot]);
+          finish_pending(true);
+        }
+        else if (cb.width == 64)
+          step1_rows<64>(b1, s1, scratch[slot], cb.width, cb.height);
+        else
+          step1_rows<0>(b1, s1, scratch[slot], cb.width, cb.height);
+        pending = true;
+        pi = i;
+        pslot = slot;
+        plcup = lcup;
+        pscup = scup;
+      }
+      if (pending)
+        finish_pending(false);
     }
 
   }

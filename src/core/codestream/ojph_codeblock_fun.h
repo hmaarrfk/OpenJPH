@@ -81,10 +81,10 @@ namespace ojph {
       ui32 missing_msbs, ui32 num_passes, ui32 lengths1, ui32 lengths2,
       ui32 width, ui32 height, ui32 stride, bool stripe_causal);
 
-    // decodes two 32-bit codeblocks at once
+    // decodes a run of 32-bit codeblocks
     struct decode_cb32_args;
-    typedef void (*cb_decoder_fun32_x2)(const decode_cb32_args& a,
-      const decode_cb32_args& b, bool results[2]);
+    typedef void (*cb_decoder_fun32_many)(const decode_cb32_args* cbs,
+      ui32 count, bool* results);
 
     // define the block encoder function signature
     typedef void (*cb_encoder_fun32)(ui32* buf, ui32 missing_msbs, 
@@ -121,8 +121,8 @@ namespace ojph {
       // a pointer to the decoder function
       cb_decoder_fun32 decode_cb32;
       cb_decoder_fun64 decode_cb64;
-      // NULL where no decoder takes two codeblocks at once
-      cb_decoder_fun32_x2 decode_cb32_x2;
+      // NULL where no decoder takes a run of codeblocks
+      cb_decoder_fun32_many decode_cb32_many;
 
       // a pointer to the encoder function
       cb_encoder_fun32 encode_cb32;
