@@ -4,6 +4,7 @@ file(GLOB CODESTREAM_HWY   "codestream/*_hwy.cpp")
 file(GLOB CODESTREAM_AVX2  "codestream/*_avx2.cpp")
 file(GLOB CODING           "coding/*.cpp" "coding/*.h")
 file(GLOB CODING_AVX2      "coding/*_avx2.cpp")
+file(GLOB CODING_AVX512    "coding/*_avx512.cpp")
 file(GLOB CODING_HWY       "coding/*_hwy.cpp")
 file(GLOB COMMON           "openjph/*.h")
 file(GLOB OTHERS           "others/*.cpp" "others/*.c")
@@ -12,7 +13,7 @@ file(GLOB TRANSFORM_AVX2   "transform/*_avx2.cpp")
 file(GLOB TRANSFORM_HWY    "transform/*_hwy.cpp")
 
 list(REMOVE_ITEM CODESTREAM ${CODESTREAM_HWY} ${CODESTREAM_AVX2})
-list(REMOVE_ITEM CODING ${CODING_AVX2} ${CODING_HWY})
+list(REMOVE_ITEM CODING ${CODING_AVX2} ${CODING_AVX512} ${CODING_HWY})
 list(REMOVE_ITEM TRANSFORM ${TRANSFORM_AVX2} ${TRANSFORM_HWY})
 list(APPEND SOURCES ${CODESTREAM} ${CODING} ${COMMON} ${OTHERS} ${TRANSFORM})
 
@@ -34,10 +35,11 @@ if(NOT EMSCRIPTEN)
 
       # the AVX2 survivors: the block decoder, the reversible
       # tx_from_cb32 kernel, and the reversible vertical lifting step
-      list(APPEND SOURCES ${CODESTREAM_AVX2} ${TRANSFORM_AVX2} ${CODING_AVX2})
+      list(APPEND SOURCES ${CODESTREAM_AVX2} ${TRANSFORM_AVX2} ${CODING_AVX2}
+        ${CODING_AVX512})
       source_group("codestream" FILES ${CODESTREAM_AVX2})
       source_group("transform" FILES ${TRANSFORM_AVX2})
-      source_group("coding" FILES ${CODING_AVX2})
+      source_group("coding" FILES ${CODING_AVX2} ${CODING_AVX512})
 
       if (OJPH_ENABLE_HWY)
         # Google Highway kernels: encoder (coding) and decode-side data
@@ -55,6 +57,7 @@ if(NOT EMSCRIPTEN)
       if (OJPH_COMPILER_MSVC_TRUE)
         set_source_files_properties(codestream/ojph_codestream_avx2.cpp PROPERTIES COMPILE_FLAGS "/arch:AVX2")
         set_source_files_properties(coding/ojph_block_decoder_avx2.cpp PROPERTIES COMPILE_FLAGS "/arch:AVX2")
+        set_source_files_properties(coding/ojph_block_decoder_avx512.cpp PROPERTIES COMPILE_FLAGS "/arch:AVX512")
         # the encoder keeps MSVC's pre-dispatch behavior: a single
         # statically selected AVX2 target (no target attributes on MSVC)
         set_source_files_properties(coding/ojph_block_encoder_hwy.cpp PROPERTIES
@@ -64,6 +67,8 @@ if(NOT EMSCRIPTEN)
       else()
         set_source_files_properties(codestream/ojph_codestream_avx2.cpp PROPERTIES COMPILE_FLAGS -mavx2)
         set_source_files_properties(coding/ojph_block_decoder_avx2.cpp PROPERTIES COMPILE_FLAGS "-mavx2 -mbmi2")
+        set_source_files_properties(coding/ojph_block_decoder_avx512.cpp PROPERTIES COMPILE_FLAGS
+          "-mavx2 -mbmi2 -mavx512f -mavx512bw -mavx512vl -mavx512cd -mavx512vbmi2")
         set_source_files_properties(transform/ojph_transform_avx2.cpp PROPERTIES COMPILE_FLAGS -mavx2)
         # dynamic dispatch: hwy's foreach_target compiles the encoder once
         # per x86 target (SSE4 through the AVX3 variants) with per-function
