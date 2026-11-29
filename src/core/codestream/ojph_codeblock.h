@@ -82,8 +82,8 @@ namespace ojph {
       void recreate(const size& cb_size, coded_cb_header* coded_cb);
 
       void decode();
-      // the same as a.decode() and then b.decode()
-      static void decode_pair(codeblock& a, codeblock& b);
+      // the same as decode() for each of the count codeblocks
+      static void decode_row(codeblock* blocks, ui32 count);
       void pull_line(line_buf *line);
 
       // used by subband::pull_line to clear runs of all-zero codeblocks

@@ -74,11 +74,12 @@ namespace ojph {
       bool stripe_causal;
     };
 
-    // AVX2-accelerated decoder for two codeblocks at once; results[i] is
-    // what ojph_decode_codeblock_avx2 returns for the i-th codeblock
+    // AVX2-accelerated decoder for a run of codeblocks, which overlaps the
+    // decoding of each with the next; results[i] is what
+    // ojph_decode_codeblock_avx2 returns for the i-th codeblock
     void
-      ojph_decode_codeblock_avx2_x2(const decode_cb32_args& a,
-        const decode_cb32_args& b, bool results[2]);
+      ojph_decode_codeblocks_avx2(const decode_cb32_args* cbs, ui32 count,
+        bool* results);
 
   }
 }
