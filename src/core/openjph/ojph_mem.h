@@ -55,6 +55,16 @@ namespace ojph {
   }
 
   /////////////////////////////////////////////////////////////////////////////
+  // Allocate and free the large blocks of a codestream's allocators.  A block
+  // freed by cached_free is kept, up to a limit, for the next cached_malloc
+  // on the same thread: memory the kernel hands out anew costs a page fault
+  // for every 4 KB on first use, which is a large part of decoding when one
+  // codestream after another is decoded on a thread.  A block freed on one
+  // thread can be reused on that thread only.
+  OJPH_EXPORT void* cached_malloc(size_t bytes);
+  OJPH_EXPORT void cached_free(void* p);
+
+  /////////////////////////////////////////////////////////////////////////////
   class mem_fixed_allocator
   {
   public:
@@ -65,7 +75,7 @@ namespace ojph {
     }
     ~mem_fixed_allocator()
     {
-      if (store) free(store);
+      cached_free(store);
     }
 
     template<typename T>
@@ -87,10 +97,10 @@ namespace ojph {
       {
         // We should be here once only, because, in subsequent, calls we
         // should have size_data + size_obj <= allocated_data
-        free(store);
+        cached_free(store);
         allocated_data = size_data + size_obj;
         allocated_data = allocated_data + (allocated_data + 19) / 20; // 5%
-        store = malloc(allocated_data);
+        store = cached_malloc(allocated_data);
         if (store == NULL)
           OJPH_ERROR(0x00090001, "malloc failed");
       }
@@ -231,12 +241,12 @@ namespace ojph {
     {
       while (store) { // stores in use
         stores_list* t = store->next_store;
-        free(store);
+        cached_free(store);
         store = t;
       }
       while (avail) { // available stores
         stores_list* t = avail->next_store;
-        free(avail);
+        cached_free(avail);
         avail = t;
       }
     }

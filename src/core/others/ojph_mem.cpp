@@ -42,6 +42,72 @@
 namespace ojph {
 
   ////////////////////////////////////////////////////////////////////////////
+  namespace {
+
+    // in front of every block, keeping the block 16-byte aligned
+    struct block_header {
+      size_t size;
+      size_t unused;
+    };
+
+    // smaller blocks are left to malloc, which reuses them well
+    const size_t cached_min_bytes = 65536;
+    const size_t cached_max_total = 32u << 20;
+    const int cached_max_blocks = 64;
+
+    struct block_cache {
+      block_header* blocks[cached_max_blocks];
+      int count = 0;
+      size_t total = 0;
+      ~block_cache()
+      {
+        for (int i = 0; i < count; ++i)
+          free(blocks[i]);
+      }
+    };
+
+    thread_local block_cache cache;
+  }
+
+  ////////////////////////////////////////////////////////////////////////////
+  void* cached_malloc(size_t bytes)
+  {
+    int best = -1;
+    for (int i = 0; i < cache.count; ++i)
+      if (cache.blocks[i]->size >= bytes
+          && (best < 0 || cache.blocks[i]->size < cache.blocks[best]->size))
+        best = i;
+    if (best >= 0)
+    {
+      block_header* h = cache.blocks[best];
+      cache.blocks[best] = cache.blocks[--cache.count];
+      cache.total -= h->size;
+      return h + 1;
+    }
+    block_header* h = (block_header*)malloc(sizeof(block_header) + bytes);
+    if (h == NULL)
+      return NULL;
+    h->size = bytes;
+    return h + 1;
+  }
+
+  ////////////////////////////////////////////////////////////////////////////
+  void cached_free(void* p)
+  {
+    if (p == NULL)
+      return;
+    block_header* h = (block_header*)p - 1;
+    if (h->size >= cached_min_bytes && cache.count < cached_max_blocks
+        && cache.total + h->size <= cached_max_total)
+    {
+      cache.blocks[cache.count++] = h;
+      cache.total += h->size;
+    }
+    else
+      free(h);
+  }
+
+  ////////////////////////////////////////////////////////////////////////////
   //
   //
   //
@@ -113,7 +179,7 @@ namespace ojph {
     else
     {
       ui32 store_bytes = stores_list::eval_store_bytes(bytes);
-      *list = (stores_list*) malloc(store_bytes);
+      *list = (stores_list*) cached_malloc(store_bytes);
       total_allocated += store_bytes;
       return new (*list) stores_list(bytes);
     }
