@@ -116,6 +116,7 @@ namespace ojph {
       // The default path: the generic C++ implementations, which serve
       // all architectures.
       decode_cb32 = ojph_decode_codeblock32;
+      decode_cb32_x2 = NULL;
       find_max_val32 = gen_find_max_val32;
       mem_clear = gen_mem_clear;
       tx_from_cb16 = gen_rev_tx_from_cb16;
@@ -153,6 +154,7 @@ namespace ojph {
       // their Highway equivalents.
       if (get_cpu_ext_level() >= X86_CPU_EXT_LEVEL_AVX2) {
         decode_cb32 = ojph_decode_codeblock_avx2;
+        decode_cb32_x2 = ojph_decode_codeblock_avx2_x2;
         if (reversible)
           tx_from_cb32 = avx2_rev_tx_from_cb32;
       }

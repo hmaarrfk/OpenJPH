@@ -65,6 +65,21 @@ namespace ojph {
         ui32 missing_msbs, ui32 num_passes, ui32 lengths1, ui32 lengths2,
         ui32 width, ui32 height, ui32 stride, bool stripe_causal);
 
+    // the arguments of one codeblock's 32-bit decode
+    struct decode_cb32_args {
+      ui8* coded_data;
+      ui32* decoded_data;
+      ui32 missing_msbs, num_passes, lengths1, lengths2;
+      ui32 width, height, stride;
+      bool stripe_causal;
+    };
+
+    // AVX2-accelerated decoder for two codeblocks at once; results[i] is
+    // what ojph_decode_codeblock_avx2 returns for the i-th codeblock
+    void
+      ojph_decode_codeblock_avx2_x2(const decode_cb32_args& a,
+        const decode_cb32_args& b, bool results[2]);
+
   }
 }
 
