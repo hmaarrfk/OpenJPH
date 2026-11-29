@@ -2310,6 +2310,13 @@ namespace ojph {
       {
         const decode_cb32_args& cb = cbs[i];
         assert((cb.stride & 0x3) == 0);
+        if (i + 1 < count)
+        {
+          const char* next = (const char*)cbs[i + 1].coded_data;
+          ui32 bytes = cbs[i + 1].lengths1 + cbs[i + 1].lengths2;
+          for (ui32 b = 0; b < bytes; b += 64)
+            _mm_prefetch(next + b, _MM_HINT_T0);
+        }
         int lcup, scup;
         if (!cb_chainable(cb, lcup, scup))
         {
