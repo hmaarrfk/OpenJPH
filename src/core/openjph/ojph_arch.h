@@ -150,6 +150,12 @@ namespace ojph {
   OJPH_EXPORT
   int get_cpu_ext_level();
 
+#if !defined(OJPH_DISABLE_SIMD) \
+  && (defined(OJPH_ARCH_X86_64) || defined(OJPH_ARCH_I386))
+  // runs the cpuid instruction for leaf eax and subleaf ecx
+  bool run_cpuid(uint32_t eax, uint32_t ecx, uint32_t* abcd);
+#endif
+
   enum : int {
     X86_CPU_EXT_LEVEL_GENERIC = 0,
     X86_CPU_EXT_LEVEL_MMX = 1,

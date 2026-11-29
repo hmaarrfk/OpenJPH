@@ -87,6 +87,7 @@ namespace ojph {
     //////////////////////////////////////////////////////////////////////////
     // the one hand-written kernel kept (measured faster than its Highway
     // equivalent; see ojph_codestream_avx2.cpp)
+    //////////////////////////////////////////////////////////////////////////
     void avx2_rev_tx_from_cb32(const ui32 *sp, void *dp, ui32 K_max,
                                float delta, ui32 count);
 #endif
@@ -153,8 +154,15 @@ namespace ojph {
       // The two hand-written AVX2 survivors; both measured faster than
       // their Highway equivalents.
       if (get_cpu_ext_level() >= X86_CPU_EXT_LEVEL_AVX2) {
-        decode_cb32 = ojph_decode_codeblock_avx2;
-        decode_cb32_many = ojph_decode_codeblocks_avx2;
+        // the decoder is built for BMI2 as well, which its bit-window
+        // shifts use; CPUs with AVX2 have it, but a virtual machine can
+        // hide it
+        uint32_t leaf7[4];
+        run_cpuid(7, 0, leaf7);
+        if (leaf7[1] & 0x100) {
+          decode_cb32 = ojph_decode_codeblock_avx2;
+          decode_cb32_many = ojph_decode_codeblocks_avx2;
+        }
         if (reversible)
           tx_from_cb32 = avx2_rev_tx_from_cb32;
       }
