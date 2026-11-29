@@ -1711,7 +1711,59 @@ namespace ojph {
     }
 
     //************************************************************************/
+    /** @brief Writes into each quad's VLC entry of a non-initial quad row
+     *  the part of its context that comes from the row above,
+     *  sigma_q (nw, n, ne, nf), for step1_quad_pair to read
+     *
+     *  The context of quad q takes bit 0x80 of the VLC entry above and to
+     *  the left, bits 0xA0 of the one above and bit 0x20 of the one above
+     *  and to the right.  The row above is complete, so this is worked out
+     *  for eight quads at a time instead of in the serial loop.  The u
+     *  entries of the row are cleared; step1_quad_pair writes them.
+     *
+     *  @param [in] sp is the start of the row in the scratch
+     *  @param [in] width is the codeblock width, in samples
+     */
+    OJPH_FORCE_INLINE
+    void step1_above_context(ui16* sp, ui32 width, ui32 sstr)
+    {
+      const ui16* above = sp - sstr;
+      ui32 quads = (width + 1) >> 1;
+      ui32 q = 0;
+      const __m256i vlc_mask = _mm256_set1_epi32(0xFFFF);
+      __m256i left = _mm256_setzero_si256();
+      for (; q + 8 <= quads; q += 8)
+      {
+        __m256i a = _mm256_and_si256(
+          _mm256_loadu_si256((const __m256i*)(above + 2 * q)), vlc_mask);
+        __m256i right = _mm256_and_si256(
+          _mm256_loadu_si256((const __m256i*)(above + 2 * q + 2)), vlc_mask);
+        __m256i a_left = _mm256_permutevar8x32_epi32(a,
+          _mm256_setr_epi32(7, 0, 1, 2, 3, 4, 5, 6));
+        a_left = _mm256_blend_epi32(a_left, left, 0x01);
+        left = _mm256_permutevar8x32_epi32(a, _mm256_set1_epi32(7));
+        __m256i c = _mm256_and_si256(a_left, _mm256_set1_epi32(0x80));
+        c = _mm256_or_si256(c, _mm256_slli_epi32(
+          _mm256_and_si256(a, _mm256_set1_epi32(0xA0)), 2));
+        c = _mm256_or_si256(c, _mm256_slli_epi32(
+          _mm256_and_si256(right, _mm256_set1_epi32(0x20)), 4));
+        _mm256_storeu_si256((__m256i*)(sp + 2 * q), c);
+      }
+      for (; q < quads; ++q)
+      {
+        ui32 c = q > 0 ? above[2 * q - 2] & 0x80 : 0;
+        c |= (above[2 * q] & 0xA0U) << 2;
+        c |= (above[2 * q + 2] & 0x20U) << 4;
+        sp[2 * q] = (ui16)c;
+        sp[2 * q + 1] = 0;
+      }
+    }
+
+    //************************************************************************/
     /** @brief Step-1 for one quad pair of a non-initial quad row
+     *
+     *  The pair's VLC entries hold, on entry, the context step1_above_context
+     *  worked out from the row above.
      *
      *  @param [in,out] c_q is the context, partial on entry; it carries
      *                      the part that comes from the quad to the left
@@ -1719,14 +1771,14 @@ namespace ojph {
      */
     OJPH_FORCE_INLINE
     void step1_quad_pair(step1_buffers& b, step1_state& s, ui16* sp,
-                         ui32& c_q, ui32& x, ui32 width, ui32 sstr)
+                         ui32& c_q, ui32& x, ui32 width)
     {
             // decode VLC
             /////////////
 
-            // sigma_q (n, ne, nf)
-            c_q |= ((sp[0 - (si32)sstr] & 0xA0U) << 2);
-            c_q |= ((sp[2 - (si32)sstr] & 0x20U) << 4);
+            // sigma_q (nw, n, ne, nf)
+            c_q |= sp[0];
+            ui32 above1 = sp[2];
 
             step1_mel_refill(b, s);
 
@@ -1749,13 +1801,8 @@ namespace ojph {
             x += 2;
 
             // prepare context for the next quad; eqn. 2 in ITU T.814
-            // sigma_q (w, sw)
-            c_q = ((t0 & 0x40U) << 2) | ((t0 & 0x80U) << 1);
-            // sigma_q (nw)
-            c_q |= sp[0 - (si32)sstr] & 0x80;
-            // sigma_q (n, ne, nf)
-            c_q |= ((sp[2 - (si32)sstr] & 0xA0U) << 2);
-            c_q |= ((sp[4 - (si32)sstr] & 0x20U) << 4);
+            // sigma_q (w, sw), and sigma_q (nw, n, ne, nf) from above
+            c_q = ((t0 & 0x40U) << 2) | ((t0 & 0x80U) << 1) | above1;
 
             //remove data from vlc stream (0 bits are removed if vlc is unused)
             dconsume(s.vlc_val, s.vlc_bits, t0 & 0x7u);
@@ -1781,8 +1828,6 @@ namespace ojph {
             // partial c_q, will be completed when we process the next quad
             // sigma_q (w, sw)
             c_q = ((t1 & 0x40U) << 2) | ((t1 & 0x80U) << 1);
-            // sigma_q (nw)
-            c_q |= sp[2 - (si32)sstr] & 0x80;
 
             //remove data from vlc stream, if qinf is not used, cwdlen is 0
             dconsume(s.vlc_val, s.vlc_bits, t1 & 0x7u);
@@ -1833,8 +1878,9 @@ namespace ojph {
         {
           ui32 c_q = 0;                           // context
           ui16 *sp = scratch + (y >> 1) * sstr;   // this row of quads
+          step1_above_context(sp, width, sstr);
           for (ui32 x = 0; x < width; sp += 4)
-            step1_quad_pair(b, s, sp, c_q, x, width, sstr);
+            step1_quad_pair(b, s, sp, c_q, x, width);
           sp[0] = sp[1] = 0;
         }
     }
@@ -1866,10 +1912,12 @@ namespace ojph {
           ui32 c_a = 0, c_b = 0, x_a = 0, x_b = 0;
           ui16 *sp_a = scratch_a + (y >> 1) * sstr;
           ui16 *sp_b = scratch_b + (y >> 1) * sstr;
+          step1_above_context(sp_a, width, sstr);
+          step1_above_context(sp_b, width, sstr);
           while (x_a < width)
           {
-            step1_quad_pair(ba, sa, sp_a, c_a, x_a, width, sstr);
-            step1_quad_pair(bb, sb, sp_b, c_b, x_b, width, sstr);
+            step1_quad_pair(ba, sa, sp_a, c_a, x_a, width);
+            step1_quad_pair(bb, sb, sp_b, c_b, x_b, width);
             sp_a += 4;
             sp_b += 4;
           }
