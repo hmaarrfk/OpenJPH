@@ -266,7 +266,7 @@ namespace ojph {
      *  end of the data
      *  read as X (1s for MagSgn, 0s for SPP).  With the stream flattened,
      *  bits for any quad can be fetched at an absolute bit position (see
-     *  dfetch), removing the serial fetch/advance state from the decode
+     *  dload), removing the serial fetch/advance state from the decode
      *  loops.
      *
      *  Writes at most cap + 1 destuffed bytes followed by 64 bytes of
@@ -279,7 +279,7 @@ namespace ojph {
      *  @param [in]  size is the number of bytes in the bitstream data
      *  @param [in]  dst is the output buffer, of at least cap + 65 bytes
      *  @param [in]  cap is the maximum number of destuffed bytes to write
-     *  @return ui32 clamp offset for dfetch; bytes at or beyond this
+     *  @return ui32 clamp offset for dload; bytes at or beyond this
      *               offset hold no stream bits (they read as X)
      */
     template<int X>
@@ -342,37 +342,33 @@ namespace ojph {
     }
 
     //************************************************************************/
-    /** @brief Fetches 128 bits from a destuffed MagSgn buffer
+    /** @brief Loads the 16 bytes of a destuffed MagSgn buffer that start
+     *  with the byte holding bit position pos
      *
-     *  Returns the 128 bits starting at bit position pos of the buffer
-     *  produced by destuff_frwd.  Unlike a stateful bitstream reader,
-     *  this carries no
-     *  serial state; fetches at independent positions can execute out of
-     *  order.  The byte offset is clamped to limit so that positions past
-     *  the end of the stream read as 1s without leaving the buffer.
+     *  The bits of interest start pos & 7 bits into the result; the
+     *  caller adds that to the bit offsets it extracts samples at, rather
+     *  than shifting the 128 bits.  Unlike a stateful bitstream reader,
+     *  this carries no serial state; loads at independent positions can
+     *  execute out of order.  The byte offset is clamped to limit so that
+     *  positions past the end of the stream read as 1s without leaving the
+     *  buffer.
      *
      *  @param [in]  dbuf is the destuffed MagSgn buffer
      *  @param [in]  limit is the clamp offset returned by destuff_frwd
      *  @param [in]  pos is the absolute bit position to fetch from
      */
     OJPH_FORCE_INLINE
-    __m128i dfetch(const ui8* dbuf, ui32 limit, ui32 pos)
+    __m128i dload(const ui8* dbuf, ui32 limit, ui32 pos)
     {
       ui32 off = pos >> 3;
       off = off < limit ? off : limit;
-      const ui8* p = dbuf + off;
-      __m128i v = _mm_loadu_si128((const __m128i*)p);
-      __m128i w = _mm_loadu_si128((const __m128i*)(p + 8));
-      int k = (int)(pos & 7);
-      __m128i r = _mm_srl_epi64(v, _mm_cvtsi32_si128(k));
-      __m128i c = _mm_sll_epi64(w, _mm_cvtsi32_si128(64 - k));
-      return _mm_or_si128(r, c);
+      return _mm_loadu_si128((const __m128i*)(dbuf + off));
     }
 
     //************************************************************************/
     /** @brief Fetches at least 57 bits from a destuffed bitstream
      *
-     *  Scalar counterpart of dfetch; returns the bits starting at bit
+     *  Scalar counterpart of dload; returns the bits starting at bit
      *  position pos of a buffer produced by destuff_frwd, in the lower
      *  bits of the result.  Bits above 64 - (pos & 7) are garbage.
      *
@@ -462,7 +458,7 @@ namespace ojph {
      *  @param [in]  nb is the number of valid bits in acc; less than 8
      *  @param [in]  dst is the output buffer, of at least cap + 65 bytes
      *  @param [in]  cap is the maximum number of destuffed bytes to write
-     *  @return ui32 clamp offset for dfetch/dfetch64; bytes at or beyond
+     *  @return ui32 clamp offset for dload/dfetch64; bytes at or beyond
      *               this offset hold no stream bits (they read as 0s)
      */
     static inline
@@ -643,13 +639,18 @@ namespace ojph {
             ui32 total_mn1 = (ui32)_mm256_extract_epi16(inc_sum, 6);
             ui32 total_mn2 = (ui32)_mm256_extract_epi16(inc_sum, 14);
 
-            __m128i ms_vec0 = dfetch(dbuf, limit, pos);
-            __m128i ms_vec1 = dfetch(dbuf, limit, pos + total_mn1);
+            ui32 pos1 = pos + total_mn1;
+            __m128i ms_vec0 = dload(dbuf, limit, pos);
+            __m128i ms_vec1 = dload(dbuf, limit, pos1);
+            __m256i k = _mm256_inserti128_si256(
+              _mm256_castsi128_si256(_mm_set1_epi32((int)(pos & 7))),
+              _mm_set1_epi32((int)(pos1 & 7)), 0x1);
             pos += total_mn1 + total_mn2;
 
             __m256i ms_vec = _mm256_inserti128_si256(_mm256_castsi128_si256(ms_vec0), ms_vec1, 0x1);
 
-            __m256i ex_sum = _mm256_bslli_epi128(inc_sum, 4); // exclusive scan
+            // exclusive scan, from the first bit of the loaded bytes
+            __m256i ex_sum = _mm256_add_epi32(_mm256_bslli_epi128(inc_sum, 4), k);
 
             // find the starting byte and starting bit
             __m256i byte_idx = _mm256_srli_epi32(ex_sum, 3);
@@ -776,11 +777,16 @@ namespace ojph {
             inc_sum = _mm256_add_epi16(inc_sum, _mm256_bslli_epi128(inc_sum, 8));
             ui32 total_mn1 = (ui32)_mm256_extract_epi16(inc_sum, 7);
             ui32 total_mn2 = (ui32)_mm256_extract_epi16(inc_sum, 15);
-            __m256i ex_sum = _mm256_bslli_epi128(inc_sum, 2); // exclusive scan
-
-            __m128i ms_vec0 = dfetch(dbuf, limit, pos);
-            __m128i ms_vec1 = dfetch(dbuf, limit, pos + total_mn1);
+            ui32 pos1 = pos + total_mn1;
+            __m128i ms_vec0 = dload(dbuf, limit, pos);
+            __m128i ms_vec1 = dload(dbuf, limit, pos1);
+            __m256i k = _mm256_inserti128_si256(
+              _mm256_castsi128_si256(_mm_set1_epi16((si16)(pos & 7))),
+              _mm_set1_epi16((si16)(pos1 & 7)), 0x1);
             pos += total_mn1 + total_mn2;
+
+            // exclusive scan, from the first bit of the loaded bytes
+            __m256i ex_sum = _mm256_add_epi16(_mm256_bslli_epi128(inc_sum, 2), k);
 
             __m256i ms_vec = _mm256_inserti128_si256(_mm256_castsi128_si256(ms_vec0), ms_vec1, 0x1);
 
