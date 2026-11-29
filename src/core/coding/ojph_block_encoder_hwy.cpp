@@ -241,6 +241,29 @@ namespace ojph {
     static inline void
     vlc_drain(vlc_struct* vlcp)
     {
+      // A byte keeps only 7 bits when its low 7 bits are all 1s and the
+      // byte before it is greater than 0x8F.  When none of the full bytes
+      // in tmp has its low 7 bits all 1s, none is stuffed, and they all go
+      // out at once: one 8-byte big-endian store puts the first at
+      // buf - pos and the next ones below it.  The store also writes the
+      // bytes below the last full one, which later bytes overwrite.
+      int n = vlcp->used_bits >> 3;
+      if (n > 0 && vlcp->pos + 8 <= vlcp->buf_size) {
+        ui64 v = ~(vlcp->tmp | 0x8080808080808080ULL);
+        ui64 low7_ones = (v - 0x0101010101010101ULL) & ~v
+                       & 0x8080808080808080ULL;
+        ui64 mask = n < 8 ? (1ULL << (n * 8)) - 1 : ~(ui64)0;
+        if ((low7_ones & mask) == 0) {
+          ui64 be = swap_bytes_if_le(vlcp->tmp);
+          memcpy(vlcp->buf - vlcp->pos - 7, &be, 8);
+          vlcp->pos += (ui32)n;
+          vlcp->last_greater_than_8F =
+            ((vlcp->tmp >> (n * 8 - 8)) & 0xFF) > 0x8F;
+          vlcp->tmp = n < 8 ? vlcp->tmp >> (n * 8) : 0;
+          vlcp->used_bits -= n * 8;
+          return;
+        }
+      }
       while (vlcp->used_bits >= 8) {
         int escape = (int)vlcp->last_greater_than_8F;
         int is_7f = (int)((vlcp->tmp & 0x7F) == 0x7F);
