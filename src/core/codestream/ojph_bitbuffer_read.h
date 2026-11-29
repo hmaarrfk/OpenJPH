@@ -57,6 +57,7 @@ namespace ojph {
     struct bit_read_buf
     {
       infile_base *file;
+      const mem_infile *mem;
       ui32 tmp;
       int avail_bits;
       bool unstuff;
@@ -69,6 +70,7 @@ namespace ojph {
     {
       bbp->avail_bits = 0;
       bbp->file = file;
+      bbp->mem = dynamic_cast<const mem_infile*>(file);
       bbp->bytes_left = bytes_left;
       bbp->tmp = 0;
       bbp->unstuff = false;
@@ -136,6 +138,19 @@ namespace ojph {
                        mem_elastic_allocator *elastic)
     {
       assert(bbp->avail_bits == 0 && bbp->unstuff == false);
+      const ui8* in_place = NULL;
+      if (bbp->mem != NULL && num_bytes <= bbp->bytes_left)
+        in_place = bbp->mem->peek(num_bytes, coded_cb_header::prefix_buf_size,
+                                  coded_cb_header::suffix_buf_size);
+      if (in_place != NULL)
+      {
+        elastic->get_buffer(0, cur_coded_list);
+        cur_coded_list->buf =
+          (ui8*)in_place - coded_cb_header::prefix_buf_size;
+        bbp->file->seek(num_bytes, infile_base::OJPH_SEEK_CUR);
+        bbp->bytes_left -= num_bytes;
+        return true;
+      }
       elastic->get_buffer(num_bytes + coded_cb_header::prefix_buf_size
         + coded_cb_header::suffix_buf_size, cur_coded_list);
       ui32 bytes = ojph_min(num_bytes, bbp->bytes_left);

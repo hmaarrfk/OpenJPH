@@ -325,6 +325,11 @@ namespace ojph {
      **/
     mem_infile& operator=(mem_infile&&) noexcept;
 
+    /**
+     * The codestream decodes codeblock data in place from data, so data
+     * must stay valid until the codestream reading from this file is
+     * closed.
+     **/
     void open(const ui8* data, size_t size);
 
     //read reads size bytes, returns the number of bytes read
@@ -334,6 +339,17 @@ namespace ojph {
     si64 tell() override { return cur_ptr - data; }
     bool eof() override { return cur_ptr >= data + size; }
     void close() override { data = cur_ptr = NULL; size = 0; }
+
+    // the next size bytes in place, when at least before bytes come before
+    // them and after bytes after them; NULL otherwise
+    const ui8* peek(size_t size, size_t before, size_t after) const
+    {
+      size_t pos = (size_t)(cur_ptr - data);
+      if (data == NULL || pos < before || pos > this->size
+          || this->size - pos < size + after)
+        return NULL;
+      return cur_ptr;
+    }
 
   private:
     // swap the contents of two instances
