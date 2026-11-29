@@ -81,6 +81,15 @@ namespace ojph {
       ojph_decode_codeblocks_avx2(const decode_cb32_args* cbs, ui32 count,
         bool* results);
 
+    // the same two decoders, built for AVX-512 (F, BW, VL, CD, VBMI2)
+    bool
+      ojph_decode_codeblock_avx512(ui8* coded_data, ui32* decoded_data,
+        ui32 missing_msbs, ui32 num_passes, ui32 lengths1, ui32 lengths2,
+        ui32 width, ui32 height, ui32 stride, bool stripe_causal);
+    void
+      ojph_decode_codeblocks_avx512(const decode_cb32_args* cbs, ui32 count,
+        bool* results);
+
   }
 }
 

@@ -54,8 +54,18 @@
 
 #include <immintrin.h>
 
+// ojph_block_decoder_avx512.cpp compiles this file a second time, for
+// AVX-512, with OJPH_BLOCK_DECODER_AVX512 defined; each build keeps its
+// own copy of the decoder in its own namespace
+#ifdef OJPH_BLOCK_DECODER_AVX512
+#define OJPH_BLOCK_DECODER_NS avx512_decoder
+#else
+#define OJPH_BLOCK_DECODER_NS avx2_decoder
+#endif
+
 namespace ojph {
   namespace local {
+  namespace OJPH_BLOCK_DECODER_NS {
 
     //************************************************************************/
     /** @brief A table that decodes several MEL symbols in one lookup
@@ -648,6 +658,13 @@ namespace ojph {
                 _mm256_set_epi32(0x0C0C0C0C, 0x08080808, 0x04040404, 0x00000000, 0x0C0C0C0C, 0x08080808, 0x04040404, 0x00000000));
             byte_idx = _mm256_add_epi32(byte_idx, _mm256_set1_epi32(0x03020100));
             __m256i d0 = _mm256_shuffle_epi8(ms_vec, byte_idx);
+#if defined(__AVX512VBMI2__) && defined(__AVX512VL__)
+            // a sample of at most 30 bits starting at bit_idx < 8 lies within
+            // the 64 bits of bytes byte_idx to byte_idx + 7
+            byte_idx = _mm256_add_epi32(byte_idx, _mm256_set1_epi32(0x04040404));
+            __m256i d1 = _mm256_shuffle_epi8(ms_vec, byte_idx);
+            d0 = _mm256_shrdv_epi32(d0, d1, bit_idx);
+#else
             byte_idx = _mm256_add_epi32(byte_idx, _mm256_set1_epi32(0x01010101));
             __m256i d1 = _mm256_shuffle_epi8(ms_vec, byte_idx);
 
@@ -664,6 +681,7 @@ namespace ojph {
             d1 = _mm256_mullo_epi16(d1, bit_shift);
             d1 = _mm256_and_si256(d1, _mm256_set1_epi32((si32)0xFF00FF00)); // 8 in MSB
             d0 = _mm256_or_si256(d0, d1);
+#endif
 
             // find location of e_k and mask
             __m256i shift;
@@ -775,6 +793,13 @@ namespace ojph {
                     0x0606, 0x0404, 0x0202, 0x0000));
             byte_idx = _mm256_add_epi16(byte_idx, _mm256_set1_epi16(0x0100));
             __m256i d0 = _mm256_shuffle_epi8(ms_vec, byte_idx);
+#if defined(__AVX512VBMI2__) && defined(__AVX512VL__)
+            // a sample of at most 15 bits starting at bit_idx < 8 lies within
+            // the 32 bits of bytes byte_idx to byte_idx + 3
+            byte_idx = _mm256_add_epi16(byte_idx, _mm256_set1_epi16(0x0202));
+            __m256i d1 = _mm256_shuffle_epi8(ms_vec, byte_idx);
+            d0 = _mm256_shrdv_epi16(d0, d1, bit_idx);
+#else
             byte_idx = _mm256_add_epi16(byte_idx, _mm256_set1_epi16(0x0101));
             __m256i d1 = _mm256_shuffle_epi8(ms_vec, byte_idx);
 
@@ -789,6 +814,7 @@ namespace ojph {
             d1 = _mm256_mullo_epi16(d1, bit_shift);
             d1 = _mm256_and_si256(d1, _mm256_set1_epi16((si16)0xFF00)); // 8 in MSB
             d0 = _mm256_or_si256(d0, d1);
+#endif
 
             // find location of e_k and mask
             __m256i shift;
@@ -801,6 +827,11 @@ namespace ojph {
             // returns 0, the same shift value the former uniform 16-bit
             // shift emulation produced (it shifted by 31)
             __m256i kq = _mm256_sub_epi16(U_q_avx, ones);
+#if defined(__AVX512BW__) && defined(__AVX512VL__)
+            // for U_q == 0, kq is 0xFFFF and the shift gives 0, as below
+            w0 = _mm256_sub_epi16(twos, w0);
+            shift = _mm256_sllv_epi16(w0, kq);
+#else
             __m256i idx = _mm256_or_si256(kq,
                 _mm256_slli_epi16(_mm256_sub_epi16(kq,
                                             _mm256_set1_epi16(8)), 8));
@@ -810,6 +841,7 @@ namespace ojph {
             __m256i pow2 = _mm256_shuffle_epi8(pow2_tbl, idx);
             w0 = _mm256_sub_epi16(twos, w0);
             shift = _mm256_mullo_epi16(w0, pow2);
+#endif
             ms_vec = _mm256_and_si256(d0, _mm256_sub_epi16(shift, ones));
 
             // next e_1
@@ -843,6 +875,9 @@ namespace ojph {
 
     // https://stackoverflow.com/a/58827596
     inline __m256i avx2_lzcnt_epi32(__m256i v) {
+#if defined(__AVX512CD__) && defined(__AVX512VL__)
+        return _mm256_lzcnt_epi32(v);
+#else
         // prevent value from being rounded up to the next power of two
         v = _mm256_andnot_si256(_mm256_srli_epi32(v, 8), v);  // keep 8 MSB
 
@@ -852,6 +887,7 @@ namespace ojph {
         v = _mm256_min_epi16(v, _mm256_set1_epi32(32));    // clamp at 32
 
         return v;
+#endif
     }
 
     //************************************************************************/
@@ -2366,6 +2402,38 @@ namespace ojph {
       }
       if (pending)
         finish_pending(false);
+    }
+
+  } // namespace OJPH_BLOCK_DECODER_NS
+
+#ifdef OJPH_BLOCK_DECODER_AVX512
+    bool ojph_decode_codeblock_avx512(ui8* coded_data, ui32* decoded_data,
+                                      ui32 missing_msbs, ui32 num_passes,
+                                      ui32 lengths1, ui32 lengths2,
+                                      ui32 width, ui32 height, ui32 stride,
+                                      bool stripe_causal)
+#else
+    bool ojph_decode_codeblock_avx2(ui8* coded_data, ui32* decoded_data,
+                                    ui32 missing_msbs, ui32 num_passes,
+                                    ui32 lengths1, ui32 lengths2,
+                                    ui32 width, ui32 height, ui32 stride,
+                                    bool stripe_causal)
+#endif
+    {
+      return OJPH_BLOCK_DECODER_NS::ojph_decode_codeblock_avx2(coded_data,
+        decoded_data, missing_msbs, num_passes, lengths1, lengths2, width,
+        height, stride, stripe_causal);
+    }
+
+#ifdef OJPH_BLOCK_DECODER_AVX512
+    void ojph_decode_codeblocks_avx512(const decode_cb32_args* cbs,
+                                       ui32 count, bool* results)
+#else
+    void ojph_decode_codeblocks_avx2(const decode_cb32_args* cbs, ui32 count,
+                                     bool* results)
+#endif
+    {
+      OJPH_BLOCK_DECODER_NS::ojph_decode_codeblocks_avx2(cbs, count, results);
     }
 
   }

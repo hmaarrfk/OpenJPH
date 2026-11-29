@@ -162,6 +162,13 @@ namespace ojph {
         if (leaf7[1] & 0x100) {
           decode_cb32 = ojph_decode_codeblock_avx2;
           decode_cb32_many = ojph_decode_codeblocks_avx2;
+          // the AVX-512 build also needs VBMI2, which is not part of the
+          // AVX-512 level
+          if (get_cpu_ext_level() >= X86_CPU_EXT_LEVEL_AVX512
+              && (leaf7[2] & 0x40)) {
+            decode_cb32 = ojph_decode_codeblock_avx512;
+            decode_cb32_many = ojph_decode_codeblocks_avx512;
+          }
         }
         if (reversible)
           tx_from_cb32 = avx2_rev_tx_from_cb32;
