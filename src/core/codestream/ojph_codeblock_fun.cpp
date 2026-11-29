@@ -157,15 +157,24 @@ namespace ojph {
         // the decoder is built for BMI2 as well, which its bit-window
         // shifts use; CPUs with AVX2 have it, but a virtual machine can
         // hide it
-        uint32_t leaf7[4];
-        run_cpuid(7, 0, leaf7);
-        if (leaf7[1] & 0x100) {
+        // init() runs for every codeblock, and cpuid is slow; query it
+        // once (thread-safe magic statics)
+        static const bool bmi2 = [] {
+          uint32_t leaf7[4];
+          run_cpuid(7, 0, leaf7);
+          return (leaf7[1] & 0x100) != 0;
+        }();
+        static const bool vbmi2 = [] {
+          uint32_t leaf7[4];
+          run_cpuid(7, 0, leaf7);
+          return (leaf7[2] & 0x40) != 0;
+        }();
+        if (bmi2) {
           decode_cb32 = ojph_decode_codeblock_avx2;
           decode_cb32_many = ojph_decode_codeblocks_avx2;
           // the AVX-512 build also needs VBMI2, which is not part of the
           // AVX-512 level
-          if (get_cpu_ext_level() >= X86_CPU_EXT_LEVEL_AVX512
-              && (leaf7[2] & 0x40)) {
+          if (get_cpu_ext_level() >= X86_CPU_EXT_LEVEL_AVX512 && vbmi2) {
             decode_cb32 = ojph_decode_codeblock_avx512;
             decode_cb32_many = ojph_decode_codeblocks_avx512;
           }
