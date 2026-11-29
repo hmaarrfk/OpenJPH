@@ -664,43 +664,49 @@ namespace ojph {
       mask = v_cmpneq(tmp1, v_zero());
       m_vec[3] = hn::And(mask, tmp);
 
-      /* cwd = s[i] & ((1U << m) - 1); cwd_len = m; computed on the
-       * per-sample rows; the transpose to per-quad emission order
-       * happens through the scalar indexing below, [sample][quad]
-       */
-      ui32 cwd[4][VL];
-      ui32 cwd_len[4][VL];
+      /* cwd = s[i] & ((1U << m) - 1); cwd_len = m; per sample row */
+      vec_u32 c_vec[4];
       for (ui32 i = 0; i < 4; ++i) {
-        hn::StoreU(m_vec[i], du, cwd_len[i]);
         tmp = hn::Shl(v_one(), m_vec[i]);
         tmp = hn::Sub(tmp, v_one());
-        tmp = hn::And(tmp, s_vec[i]);
-        hn::StoreU(tmp, du, cwd[i]);
+        c_vec[i] = hn::And(tmp, s_vec[i]);
       }
 
-      /* per quad: emit samples 0..3; all four fused into one call when
-       * they fit the 64-bit accumulator, otherwise two calls of two
+      /* per quad, the 4 codewords one after the other, in 64-bit lanes:
+       * samples 0 and 1 (lo), samples 2 and 3 (hi), and all four (full),
+       * which holds only when they fit 64 bits; a sample has at most 30
+       * bits, so lo and hi always fit
        */
-      for (ui32 q = 0; q < VL; ++q) {
-        ui64 _cwd     = cwd[0][q];
-        int  _cwd_len = (int)cwd_len[0][q];
-        _cwd     |= ((ui64)cwd[1][q]) << _cwd_len;
-        _cwd_len += (int)cwd_len[1][q];
+      const hn::Repartition<uint64_t, tag_u32> d64;
+      ui64 lo[VL], hi[VL], full[VL];
+      ui32 lo_len[VL], len[VL];
+      hn::StoreU(hn::Add(m_vec[0], m_vec[1]), du, lo_len);
+      hn::StoreU(hn::Add(hn::Add(m_vec[0], m_vec[1]),
+                         hn::Add(m_vec[2], m_vec[3])), du, len);
+      const ui32 half = (ui32)hn::Lanes(d64);
+      for (ui32 h = 0; h < VL; h += half) {
+        auto widen = [&](vec_u32 v) {
+          return h == 0 ? hn::PromoteLowerTo(d64, v)
+                        : hn::PromoteUpperTo(d64, v);
+        };
+        auto l0 = widen(m_vec[0]), l2 = widen(m_vec[2]);
+        auto v_lo = hn::Or(widen(c_vec[0]), hn::Shl(widen(c_vec[1]), l0));
+        auto v_hi = hn::Or(widen(c_vec[2]), hn::Shl(widen(c_vec[3]), l2));
+        auto l_lo = hn::Add(l0, widen(m_vec[1]));
+        // l_lo can be 64 only when hi is empty; then the shift by 0 adds 0
+        auto v_full = hn::Or(v_lo, hn::Shl(v_hi,
+                               hn::And(l_lo, hn::Set(d64, 63))));
+        hn::StoreU(v_lo, d64, lo + h);
+        hn::StoreU(v_hi, d64, hi + h);
+        hn::StoreU(v_full, d64, full + h);
+      }
 
-        int len1 = (int)cwd_len[2][q] + (int)cwd_len[3][q];
-        if (HWY_LIKELY(_cwd_len + len1 <= 64)) {
-          _cwd     |= ((ui64)cwd[2][q]) << _cwd_len;
-          _cwd_len += (int)cwd_len[2][q];
-          _cwd     |= ((ui64)cwd[3][q]) << _cwd_len;
-          _cwd_len += (int)cwd_len[3][q];
-          ms_encode_nodefer(msp, _cwd, _cwd_len);
-        } else {
-          ms_encode_nodefer(msp, _cwd, _cwd_len);
-          _cwd     = cwd[2][q];
-          _cwd_len = (int)cwd_len[2][q];
-          _cwd     |= ((ui64)cwd[3][q]) << _cwd_len;
-          _cwd_len += (int)cwd_len[3][q];
-          ms_encode_nodefer(msp, _cwd, _cwd_len);
+      for (ui32 q = 0; q < VL; ++q) {
+        if (HWY_LIKELY(len[q] <= 64))
+          ms_encode_nodefer(msp, full[q], (int)len[q]);
+        else {
+          ms_encode_nodefer(msp, lo[q], (int)lo_len[q]);
+          ms_encode_nodefer(msp, hi[q], (int)(len[q] - lo_len[q]));
         }
       }
       ms_drain(msp);
