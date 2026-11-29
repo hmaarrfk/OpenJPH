@@ -49,6 +49,7 @@
 #include "ojph_params.h"
 #include "ojph_codestream_local.h"
 #include "ojph_codeblock.h"
+#include "../coding/ojph_block_decoder.h"
 #include "ojph_subband.h"
 #include "ojph_resolution.h"
 
@@ -270,10 +271,57 @@ namespace ojph {
     }
 
     //////////////////////////////////////////////////////////////////////////
+    bool codeblock::has_coded_data() const
+    {
+      return coded_cb->pass_length[0] > 0 && coded_cb->num_passes > 0 &&
+             coded_cb->next_coded != NULL;
+    }
+
+    //////////////////////////////////////////////////////////////////////////
+    void codeblock::finish_decode(bool result)
+    {
+      if (result == false)
+      {
+        if (resilient == true) {
+          OJPH_INFO(0x000300A1, "Error decoding a codeblock.");
+          zero_block = true;
+        }
+        else
+          OJPH_ERROR(0x000300A1, "Error decoding a codeblock.");
+      }
+    }
+
+    //////////////////////////////////////////////////////////////////////////
+    void codeblock::decode_pair(codeblock& a, codeblock& b)
+    {
+      if (a.codeblock_functions.decode_cb32_x2 == NULL
+          || a.precision != BUF32 || b.precision != BUF32
+          || !a.has_coded_data() || !b.has_coded_data())
+      {
+        a.decode();
+        b.decode();
+        return;
+      }
+      decode_cb32_args args_a = {
+        a.coded_cb->next_coded->buf + coded_cb_header::prefix_buf_size,
+        a.buf32, a.coded_cb->missing_msbs, a.coded_cb->num_passes,
+        a.coded_cb->pass_length[0], a.coded_cb->pass_length[1],
+        a.cb_size.w, a.cb_size.h, a.stride, a.stripe_causal };
+      decode_cb32_args args_b = {
+        b.coded_cb->next_coded->buf + coded_cb_header::prefix_buf_size,
+        b.buf32, b.coded_cb->missing_msbs, b.coded_cb->num_passes,
+        b.coded_cb->pass_length[0], b.coded_cb->pass_length[1],
+        b.cb_size.w, b.cb_size.h, b.stride, b.stripe_causal };
+      bool results[2];
+      a.codeblock_functions.decode_cb32_x2(args_a, args_b, results);
+      a.finish_decode(results[0]);
+      b.finish_decode(results[1]);
+    }
+
+    //////////////////////////////////////////////////////////////////////////
     void codeblock::decode()
     {
-      if (coded_cb->pass_length[0] > 0 && coded_cb->num_passes > 0 &&
-          coded_cb->next_coded != NULL)
+      if (has_coded_data())
       {
         bool result;
         if (precision == BUF32)
@@ -366,15 +414,7 @@ namespace ojph {
               cb_size.w, cb_size.h, stride, stripe_causal);
         }
 
-        if (result == false)
-        {
-          if (resilient == true) {
-            OJPH_INFO(0x000300A1, "Error decoding a codeblock.");
-            zero_block = true;
-          }
-          else
-            OJPH_ERROR(0x000300A1, "Error decoding a codeblock.");
-        }
+        finish_decode(result);
       }
       else
         zero_block = true;

@@ -82,6 +82,8 @@ namespace ojph {
       void recreate(const size& cb_size, coded_cb_header* coded_cb);
 
       void decode();
+      // the same as a.decode() and then b.decode()
+      static void decode_pair(codeblock& a, codeblock& b);
       void pull_line(line_buf *line);
 
       // used by subband::pull_line to clear runs of all-zero codeblocks
@@ -92,6 +94,9 @@ namespace ojph {
       bool is_buf64() const { return precision == BUF64; }
 
     private:
+      bool has_coded_data() const;
+      void finish_decode(bool result);
+
       ui32 precision;
       union {
         ui32* buf32;

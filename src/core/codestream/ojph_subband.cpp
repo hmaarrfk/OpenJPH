@@ -378,8 +378,13 @@ namespace ojph {
             cb_size.w = cbx1 - cbx0;
             blocks[i].recreate(cb_size,
                                coded_cbs + i + cur_cb_row * num_blocks.w);
-            blocks[i].decode();
           }
+          // two codeblocks at a time, which a decoder can overlap
+          ui32 i = 0;
+          for (; i + 1 < num_blocks.w; i += 2)
+            codeblock::decode_pair(blocks[i], blocks[i + 1]);
+          if (i < num_blocks.w)
+            blocks[i].decode();
           ++cur_cb_row;
         }
       }

@@ -1557,64 +1557,91 @@ namespace ojph {
     }
 
     //************************************************************************/
-    /** @brief Step-1: decode the VLC and MEL segments into the scratch buffer.
-     *
-     *  Outlined so the serial scalar VLC/MEL chain gets its own register
-     *  allocation, isolated from the step-2 / SPP-MRP code paths.
+    /** @brief The buffers step 1 reads from: the de-stuffed VLC segment and
+     *  the MEL events decoded so far
      */
-    OJPH_NO_INLINE
-    void decode_cb_step1_vlc(ui16* scratch, ui8* coded_data, int lcup,
-                             int scup, ui32 width, ui32 height, ui32 sstr)
+    struct step1_buffers {
+      // de-stuff the VLC segment; its size is at most scup - 1 < 4095
+      // bytes (scup is a 12-bit value), and consumption per quad pair is
+      // at most 7 + 7 + 30 bits, so 4096 bytes always suffice
+      ui8 vlc_buf[4096 + 72];
+      // MEL events, decoded as the quads need them, 64 the first time
+      // and twice as many each time after, up to 256; a quad pair uses
+      // no more than 3 events
+      ui64 events[64 + 2];
+      mel_events mel;
+      ui32 vlc_limit;
+    };
+
+    //************************************************************************/
+    /** @brief The scalars step 1 carries from one quad pair to the next
+     *
+     *  Kept apart from step1_buffers, which holds arrays, so that the
+     *  compiler can keep these in registers.
+     */
+    struct step1_state {
+      ui64 vlc_val;
+      ui32 vlc_off, vlc_bits;
+      ui32 mel_idx, mel_avail, mel_batch;
+    };
+
+    //************************************************************************/
+    OJPH_FORCE_INLINE
+    void step1_begin(step1_buffers& b, step1_state& s, ui8* coded_data,
+                     int lcup, int scup)
     {
-        // de-stuff the VLC segment; its size is at most scup - 1 < 4095
-        // bytes (scup is a 12-bit value), and consumption per quad pair is
-        // at most 7 + 7 + 30 bits, so 4096 bytes always suffice
-        const ui32 vlc_cap = 4096;
-        ui8 vlc_buf[vlc_cap + 72];
-        ui32 vlc_limit = destuff_vlc(coded_data, lcup, scup,
-                                     vlc_buf, vlc_cap);
-        ui32 vlc_off = 0;
-        ui32 vlc_bits = 0;
+      b.vlc_limit = destuff_vlc(coded_data, lcup, scup, b.vlc_buf, 4096);
+      b.mel.init(coded_data + lcup - scup, scup - 1);
+      s.vlc_val = 0;
+      s.vlc_off = 0;
+      s.vlc_bits = 0;
+      s.mel_idx = 0;
+      s.mel_avail = 0;
+      s.mel_batch = 64;
+    }
 
-        // MEL events, decoded as the quads need them, 64 the first time
-        // and twice as many each time after, up to 256; a quad pair uses
-        // no more than 3 events
-        ui64 events[64 + 2];
-        mel_events mel;
-        mel.init(coded_data + lcup - scup, scup - 1);
-        ui32 mel_idx = 0, mel_avail = 0, mel_batch = 64;
+    //************************************************************************/
+    OJPH_FORCE_INLINE
+    void step1_mel_refill(step1_buffers& b, step1_state& s)
+    {
+      if (s.mel_idx + 3 > s.mel_avail)
+      {
+        ui32 target = s.mel_idx + s.mel_batch;
+        s.mel_avail = mel_decode_events(b.mel, b.events,
+          target < 64 * 64 ? target : 64 * 64);
+        s.mel_batch = s.mel_batch < 256 ? s.mel_batch << 1 : 256;
+      }
+    }
 
-        ui64 vlc_val = 0;
+    //************************************************************************/
+    /** @brief Step-1 for the initial quad row */
+    OJPH_FORCE_INLINE
+    void step1_initial_row(step1_buffers& b, step1_state& s, ui16* scratch,
+                           ui32 width)
+    {
         ui32 c_q = 0;
         ui16 *sp = scratch;
-        //initial quad row
         for (ui32 x = 0; x < width; sp += 4)
         {
           // decode VLC
           /////////////
 
-          if (mel_idx + 3 > mel_avail)
-          {
-            ui32 target = mel_idx + mel_batch;
-            mel_avail = mel_decode_events(mel, events,
-              target < 64 * 64 ? target : 64 * 64);
-            mel_batch = mel_batch < 256 ? mel_batch << 1 : 256;
-          }
+          step1_mel_refill(b, s);
 
           // first quad
-          drefill(vlc_val, vlc_bits, vlc_off, vlc_buf, vlc_limit);
+          drefill(s.vlc_val, s.vlc_bits, s.vlc_off, b.vlc_buf, b.vlc_limit);
 
           //decode VLC using the context c_q and the head of VLC bitstream
-          ui16 t0 = vlc_tbl0[ c_q + (vlc_val & 0x7F) ];
+          ui16 t0 = vlc_tbl0[ c_q + (s.vlc_val & 0x7F) ];
 
           // if context is zero, use one MEL event; if the event is 0,
           // discard decoded data, since we will decode again using a
           // different context
           if (c_q == 0) //zero context
           {
-            ui32 ev = (ui32)(events[mel_idx >> 6] >> (mel_idx & 63)) & 1u;
+            ui32 ev = (ui32)(b.events[s.mel_idx >> 6] >> (s.mel_idx & 63)) & 1u;
             if (ev == 0) t0 = 0;
-            ++mel_idx;
+            ++s.mel_idx;
           }
           sp[0] = t0;
           x += 2;
@@ -1623,21 +1650,21 @@ namespace ojph {
           c_q = ((t0 & 0x10U) << 3) | ((t0 & 0xE0U) << 2);
 
           //remove data from vlc stream (0 bits are removed if vlc is not used)
-          dconsume(vlc_val, vlc_bits, t0 & 0x7u);
+          dconsume(s.vlc_val, s.vlc_bits, t0 & 0x7u);
 
           //second quad
           ui16 t1 = 0;
 
           //decode VLC using the context c_q and the head of VLC bitstream
-          t1 = vlc_tbl0[c_q + (vlc_val & 0x7F)];
+          t1 = vlc_tbl0[c_q + (s.vlc_val & 0x7F)];
 
           // if context is zero, use one MEL event; if event is 0, discard
           // decoded t1
           if (c_q == 0 && x < width) //zero context
           {
-            ui32 ev = (ui32)(events[mel_idx >> 6] >> (mel_idx & 63)) & 1u;
+            ui32 ev = (ui32)(b.events[s.mel_idx >> 6] >> (s.mel_idx & 63)) & 1u;
             if (ev == 0) t1 = 0;
-            ++mel_idx;
+            ++s.mel_idx;
           }
           t1 = x < width ? t1 : 0;
           sp[2] = t1;
@@ -1647,7 +1674,7 @@ namespace ojph {
           c_q = ((t1 & 0x10U) << 3) | ((t1 & 0xE0U) << 2);
 
           //remove data from vlc stream, if qinf is not used, cwdlen is 0
-          dconsume(vlc_val, vlc_bits, t1 & 0x7u);
+          dconsume(s.vlc_val, s.vlc_bits, t1 & 0x7u);
 
           // decode u
           /////////////
@@ -1657,20 +1684,20 @@ namespace ojph {
           // and increment uvlc_mode by 0x40 if the event is 1
           {
             ui32 z = (uvlc_mode == 0xc0);
-            ui32 ev = (ui32)(events[mel_idx >> 6] >> (mel_idx & 63)) & 1u;
+            ui32 ev = (ui32)(b.events[s.mel_idx >> 6] >> (s.mel_idx & 63)) & 1u;
             uvlc_mode += (z & ev) << 6;
-            mel_idx += z;
+            s.mel_idx += z;
           }
 
           //decode uvlc_mode to get u for both quads
-          ui32 uvlc_entry = uvlc_tbl0[uvlc_mode + (vlc_val & 0x3F)];
+          ui32 uvlc_entry = uvlc_tbl0[uvlc_mode + (s.vlc_val & 0x3F)];
           //remove total prefix length
-          dconsume(vlc_val, vlc_bits, uvlc_entry & 0x7u);
+          dconsume(s.vlc_val, s.vlc_bits, uvlc_entry & 0x7u);
           uvlc_entry >>= 3;
           //extract suffixes for quad 0 and 1
           ui32 len = uvlc_entry & 0xF;           //suffix length for 2 quads
-          ui32 tmp = (ui32)vlc_val & ((1u << len) - 1); //suffix value, 2 quads
-          dconsume(vlc_val, vlc_bits, len);
+          ui32 tmp = (ui32)s.vlc_val & ((1u << len) - 1); //suffix value, 2 quads
+          dconsume(s.vlc_val, s.vlc_bits, len);
           uvlc_entry >>= 4;
           // quad 0 length
           len = uvlc_entry & 0x7; // quad 0 suffix length
@@ -1681,15 +1708,19 @@ namespace ojph {
           sp[3] = u_q;
         }
         sp[0] = sp[1] = 0;
+    }
 
-        //non initial quad rows
-        for (ui32 y = 2; y < height; y += 2)
-        {
-          c_q = 0;                                // context
-          ui16 *sp = scratch + (y >> 1) * sstr;   // this row of quads
-
-          for (ui32 x = 0; x < width; sp += 4)
-          {
+    //************************************************************************/
+    /** @brief Step-1 for one quad pair of a non-initial quad row
+     *
+     *  @param [in,out] c_q is the context, partial on entry; it carries
+     *                      the part that comes from the quad to the left
+     *  @param [in,out] x is the column of the pair's first quad, in samples
+     */
+    OJPH_FORCE_INLINE
+    void step1_quad_pair(step1_buffers& b, step1_state& s, ui16* sp,
+                         ui32& c_q, ui32& x, ui32 width, ui32 sstr)
+    {
             // decode VLC
             /////////////
 
@@ -1697,28 +1728,22 @@ namespace ojph {
             c_q |= ((sp[0 - (si32)sstr] & 0xA0U) << 2);
             c_q |= ((sp[2 - (si32)sstr] & 0x20U) << 4);
 
-            if (mel_idx + 3 > mel_avail)
-            {
-              ui32 target = mel_idx + mel_batch;
-              mel_avail = mel_decode_events(mel, events,
-                target < 64 * 64 ? target : 64 * 64);
-              mel_batch = mel_batch < 256 ? mel_batch << 1 : 256;
-            }
+            step1_mel_refill(b, s);
 
             // first quad
-            drefill(vlc_val, vlc_bits, vlc_off, vlc_buf, vlc_limit);
+            drefill(s.vlc_val, s.vlc_bits, s.vlc_off, b.vlc_buf, b.vlc_limit);
 
             //decode VLC using the context c_q and the head of VLC bitstream
-            ui16 t0 = vlc_tbl1[ c_q + (vlc_val & 0x7F) ];
+            ui16 t0 = vlc_tbl1[ c_q + (s.vlc_val & 0x7F) ];
 
             // if context is zero, use one MEL event; if the event is 0,
             // discard decoded data, since we will decode again using a
             // different context
             if (c_q == 0) //zero context
             {
-              ui32 ev = (ui32)(events[mel_idx >> 6] >> (mel_idx & 63)) & 1u;
+              ui32 ev = (ui32)(b.events[s.mel_idx >> 6] >> (s.mel_idx & 63)) & 1u;
               if (ev == 0) t0 = 0;
-              ++mel_idx;
+              ++s.mel_idx;
             }
             sp[0] = t0;
             x += 2;
@@ -1733,21 +1758,21 @@ namespace ojph {
             c_q |= ((sp[4 - (si32)sstr] & 0x20U) << 4);
 
             //remove data from vlc stream (0 bits are removed if vlc is unused)
-            dconsume(vlc_val, vlc_bits, t0 & 0x7u);
+            dconsume(s.vlc_val, s.vlc_bits, t0 & 0x7u);
 
             //second quad
             ui16 t1 = 0;
 
             //decode VLC using the context c_q and the head of VLC bitstream
-            t1 = vlc_tbl1[ c_q + (vlc_val & 0x7F)];
+            t1 = vlc_tbl1[ c_q + (s.vlc_val & 0x7F)];
 
-            // if context is zero, use one MEL event; if event is 0,
-            // discard decoded t1
+            // if context is zero, use one MEL event; if event is 0, discard
+            // decoded t1
             if (c_q == 0 && x < width) //zero context
             {
-              ui32 ev = (ui32)(events[mel_idx >> 6] >> (mel_idx & 63)) & 1u;
+              ui32 ev = (ui32)(b.events[s.mel_idx >> 6] >> (s.mel_idx & 63)) & 1u;
               if (ev == 0) t1 = 0;
-              ++mel_idx;
+              ++s.mel_idx;
             }
             t1 = x < width ? t1 : 0;
             sp[2] = t1;
@@ -1760,35 +1785,154 @@ namespace ojph {
             c_q |= sp[2 - (si32)sstr] & 0x80;
 
             //remove data from vlc stream, if qinf is not used, cwdlen is 0
-            dconsume(vlc_val, vlc_bits, t1 & 0x7u);
+            dconsume(s.vlc_val, s.vlc_bits, t1 & 0x7u);
 
             // decode u using wide UVLC table
             /////////////
             ui32 uvlc_mode = (((t0 >> 3) & 1u) | (((t1 >> 3) & 1u) << 1));
             ui32 uvlc_entry =
-              uvlc_tbl1_wide[(uvlc_mode << 10) | (vlc_val & 0x3FF)];
+              uvlc_tbl1_wide[(uvlc_mode << 10) | (s.vlc_val & 0x3FF)];
             ui32 total_bits = uvlc_entry & 0x1F;
             if (total_bits < 0x1F) {
               sp[1] = (ui16)((uvlc_entry >> 5) & 0xFF);
               sp[3] = (ui16)((uvlc_entry >> 13) & 0xFF);
-              dconsume(vlc_val, vlc_bits, total_bits);
+              dconsume(s.vlc_val, s.vlc_bits, total_bits);
             } else {
               uvlc_mode = ((t0 & 0x8U) << 3) | ((t1 & 0x8U) << 4);
-              uvlc_entry = uvlc_tbl1[uvlc_mode + (vlc_val & 0x3F)];
-              dconsume(vlc_val, vlc_bits, uvlc_entry & 0x7u);
+              uvlc_entry = uvlc_tbl1[uvlc_mode + (s.vlc_val & 0x3F)];
+              dconsume(s.vlc_val, s.vlc_bits, uvlc_entry & 0x7u);
               uvlc_entry >>= 3;
               ui32 len = uvlc_entry & 0xF;
-              ui32 tmp = (ui32)vlc_val & ((1u << len) - 1);
-              dconsume(vlc_val, vlc_bits, len);
+              ui32 tmp = (ui32)s.vlc_val & ((1u << len) - 1);
+              dconsume(s.vlc_val, s.vlc_bits, len);
               uvlc_entry >>= 4;
               len = uvlc_entry & 0x7;
               uvlc_entry >>= 3;
               sp[1] = (ui16)((uvlc_entry & 7) + (tmp & ~(0xFFU << len)));
               sp[3] = (ui16)((uvlc_entry >> 3) + (tmp >> len));
             }
-          }
+    }
+
+    //************************************************************************/
+    /** @brief Step-1: decode the VLC and MEL segments into the scratch buffer.
+     *
+     *  Outlined so the serial scalar VLC/MEL chain gets its own register
+     *  allocation, isolated from the step-2 / SPP-MRP code paths.
+     */
+    OJPH_NO_INLINE
+    void decode_cb_step1_vlc(ui16* scratch, ui8* coded_data, int lcup,
+                             int scup, ui32 width, ui32 height, ui32 sstr)
+    {
+        step1_buffers b;
+        step1_state s;
+        step1_begin(b, s, coded_data, lcup, scup);
+        step1_initial_row(b, s, scratch, width);
+
+        //non initial quad rows
+        for (ui32 y = 2; y < height; y += 2)
+        {
+          ui32 c_q = 0;                           // context
+          ui16 *sp = scratch + (y >> 1) * sstr;   // this row of quads
+          for (ui32 x = 0; x < width; sp += 4)
+            step1_quad_pair(b, s, sp, c_q, x, width, sstr);
           sp[0] = sp[1] = 0;
         }
+    }
+
+    //************************************************************************/
+    /** @brief Step-1 for two codeblocks of the same size at once
+     *
+     *  Each codeblock's step 1 is one serial chain of table lookups, too
+     *  short of independent work to keep the core busy; decoding two
+     *  codeblocks in the same loop gives it a second chain to overlap with
+     *  the first.  The scratch each codeblock gets is the same as from
+     *  decode_cb_step1_vlc.
+     */
+    OJPH_NO_INLINE
+    void decode_cb_step1_vlc_x2(ui16* scratch_a, ui8* coded_a, int lcup_a,
+                                int scup_a, ui16* scratch_b, ui8* coded_b,
+                                int lcup_b, int scup_b, ui32 width,
+                                ui32 height, ui32 sstr)
+    {
+        step1_buffers ba, bb;
+        step1_state sa, sb;
+        step1_begin(ba, sa, coded_a, lcup_a, scup_a);
+        step1_begin(bb, sb, coded_b, lcup_b, scup_b);
+        step1_initial_row(ba, sa, scratch_a, width);
+        step1_initial_row(bb, sb, scratch_b, width);
+
+        for (ui32 y = 2; y < height; y += 2)
+        {
+          ui32 c_a = 0, c_b = 0, x_a = 0, x_b = 0;
+          ui16 *sp_a = scratch_a + (y >> 1) * sstr;
+          ui16 *sp_b = scratch_b + (y >> 1) * sstr;
+          while (x_a < width)
+          {
+            step1_quad_pair(ba, sa, sp_a, c_a, x_a, width, sstr);
+            step1_quad_pair(bb, sb, sp_b, c_b, x_b, width, sstr);
+            sp_a += 4;
+            sp_b += 4;
+          }
+          sp_a[0] = sp_a[1] = 0;
+          sp_b[0] = sp_b[1] = 0;
+        }
+    }
+
+    //************************************************************************/
+    /** @brief Clears the part of the scratch that step 1 and step 2 read
+     *  before they write it
+     */
+    OJPH_FORCE_INLINE
+    void step1_zero_scratch(ui16* scratch, ui32 height, ui32 sstr)
+    {
+      ui32 quad_rows = (height + 1u) >> 1;
+      size_t scratch_zero = (size_t)(quad_rows + 1) * sstr;
+      if (scratch_zero > 8 * 513) scratch_zero = 8 * 513;
+      memset(scratch, 0, scratch_zero * sizeof(ui16));
+    }
+
+    //************************************************************************/
+    /** @brief Decodes the MagSgn segment and the SgnProp and MagRef passes
+     *  once step 1 has filled the scratch
+     */
+    static bool decode_cb_after_step1(ui16* scratch, ui32* decoded_data,
+                                      ui8* coded_data, ui32 missing_msbs,
+                                      ui32 num_passes, ui32 lengths1,
+                                      ui32 lengths2, ui32 width, ui32 height,
+                                      ui32 stride, ui32 sstr, int lcup,
+                                      int scup, bool stripe_causal)
+    {
+      ui32 p = 30 - missing_msbs; // The least significant bitplane for CUP
+      ui32 mmsbp2 = missing_msbs + 2;
+
+      // step2 we decode magsgn
+      // mmsbp2 equals K_max + 1 (we decode up to K_max bits + 1 sign bit)
+      // The 32 bit path decode 16 bits data, for which one would think
+      // 16 bits are enough, because we want to put in the center of the
+      // bin.
+      // If you have mmsbp2 equals 16 bit, and reversible coding, and
+      // no bitplanes are missing, then we can decoding using the 16 bit
+      // path, but we are not doing this here.
+      if (mmsbp2 >= 16)
+      {
+        if (!decode_cb_step2_32bit(scratch, decoded_data, coded_data,
+                                   width, height, stride, sstr, p, mmsbp2,
+                                   lcup, scup))
+          return false;
+      }
+      else {
+        if (!decode_cb_step2_16bit(scratch, decoded_data, coded_data,
+                                   width, height, stride, sstr, p, mmsbp2,
+                                   lcup, scup))
+          return false;
+      }
+
+      if (num_passes > 1)
+        decode_cb_spp_mrp(scratch, decoded_data, coded_data, width, height,
+                          stride, sstr, p, num_passes, lengths1, lengths2,
+                          stripe_causal);
+
+      return true;
     }
 
     bool ojph_decode_codeblock_avx2(ui8* coded_data, ui32* decoded_data,
@@ -1852,7 +1996,6 @@ namespace ojph {
           }
         }
       }
-      ui32 p = 30 - missing_msbs; // The least significant bitplane for CUP
       // There is a way to handle the case of p == 0, but a different path
       // is required
 
@@ -1897,15 +2040,10 @@ namespace ojph {
       ui16 scratch[8 * 513] = {0};
 #else
       ui16 scratch[8 * 513];
-      ui32 quad_rows = (height + 1u) >> 1;
-      size_t scratch_zero = (size_t)(quad_rows + 1) * sstr;
-      if (scratch_zero > 8 * 513) scratch_zero = 8 * 513;
-      memset(scratch, 0, scratch_zero * sizeof(ui16));
+      step1_zero_scratch(scratch, height, sstr);
 #endif
 
       assert((stride & 0x3) == 0);
-
-      ui32 mmsbp2 = missing_msbs + 2;
 
       // The cleanup pass is decoded in two steps; in step one,
       // the VLC and MEL segments are decoded, generating a record that
@@ -1916,35 +2054,73 @@ namespace ojph {
       // step 1: decode VLC and MEL segments into scratch
       decode_cb_step1_vlc(scratch, coded_data, lcup, scup, width, height, sstr);
 
-      // step2 we decode magsgn
-      // mmsbp2 equals K_max + 1 (we decode up to K_max bits + 1 sign bit)
-      // The 32 bit path decode 16 bits data, for which one would think
-      // 16 bits are enough, because we want to put in the center of the
-      // bin.
-      // If you have mmsbp2 equals 16 bit, and reversible coding, and
-      // no bitplanes are missing, then we can decoding using the 16 bit
-      // path, but we are not doing this here.
-      if (mmsbp2 >= 16)
-      {
-        if (!decode_cb_step2_32bit(scratch, decoded_data, coded_data,
-                                   width, height, stride, sstr, p, mmsbp2,
-                                   lcup, scup))
-          return false;
-      }
-      else {
-        if (!decode_cb_step2_16bit(scratch, decoded_data, coded_data,
-                                   width, height, stride, sstr, p, mmsbp2,
-                                   lcup, scup))
-          return false;
-      }
-
-      if (num_passes > 1)
-        decode_cb_spp_mrp(scratch, decoded_data, coded_data, width, height,
-                          stride, sstr, p, num_passes, lengths1, lengths2,
-                          stripe_causal);
-
-      return true;
+      return decode_cb_after_step1(scratch, decoded_data, coded_data,
+                                   missing_msbs, num_passes, lengths1,
+                                   lengths2, width, height, stride, sstr,
+                                   lcup, scup, stripe_causal);
     }
+
+    //************************************************************************/
+    /** @brief Whether a codeblock can take the two-codeblock path, which
+     *  leaves out the cases ojph_decode_codeblock_avx2 warns about or
+     *  rejects; it also finds the codeblock's lcup and scup
+     */
+    static bool cb_pairable(const decode_cb32_args& cb, int& lcup, int& scup)
+    {
+      if (cb.num_passes == 0 || cb.num_passes > 3)
+        return false;
+      if (cb.num_passes > 1 && cb.lengths2 == 0)
+        return false;
+      if (cb.missing_msbs > 28 || cb.lengths1 < 2)
+        return false;
+      lcup = (int)cb.lengths1;
+      scup = (((int)cb.coded_data[lcup-1]) << 4) + (cb.coded_data[lcup-2] & 0xF);
+      return scup >= 2 && scup <= lcup && scup <= 4079;
+    }
+
+    //************************************************************************/
+    void ojph_decode_codeblock_avx2_x2(const decode_cb32_args& a,
+                                       const decode_cb32_args& b,
+                                       bool results[2])
+    {
+      int lcup_a, scup_a, lcup_b, scup_b;
+      if (a.width != b.width || a.height != b.height
+          || !cb_pairable(a, lcup_a, scup_a)
+          || !cb_pairable(b, lcup_b, scup_b))
+      {
+        results[0] = ojph_decode_codeblock_avx2(a.coded_data,
+          a.decoded_data, a.missing_msbs, a.num_passes, a.lengths1,
+          a.lengths2, a.width, a.height, a.stride, a.stripe_causal);
+        results[1] = ojph_decode_codeblock_avx2(b.coded_data,
+          b.decoded_data, b.missing_msbs, b.num_passes, b.lengths1,
+          b.lengths2, b.width, b.height, b.stride, b.stripe_causal);
+        return;
+      }
+
+      ui32 sstr = ((a.width + 2u) + 7u) & ~7u; // multiples of 8
+#ifdef __MINGW64__
+      ui16 scratch_a[8 * 513] = {0};
+      ui16 scratch_b[8 * 513] = {0};
+#else
+      ui16 scratch_a[8 * 513];
+      ui16 scratch_b[8 * 513];
+      step1_zero_scratch(scratch_a, a.height, sstr);
+      step1_zero_scratch(scratch_b, b.height, sstr);
+#endif
+      assert((a.stride & 0x3) == 0 && (b.stride & 0x3) == 0);
+
+      decode_cb_step1_vlc_x2(scratch_a, a.coded_data, lcup_a, scup_a,
+                             scratch_b, b.coded_data, lcup_b, scup_b,
+                             a.width, a.height, sstr);
+
+      results[0] = decode_cb_after_step1(scratch_a, a.decoded_data,
+        a.coded_data, a.missing_msbs, a.num_passes, a.lengths1, a.lengths2,
+        a.width, a.height, a.stride, sstr, lcup_a, scup_a, a.stripe_causal);
+      results[1] = decode_cb_after_step1(scratch_b, b.decoded_data,
+        b.coded_data, b.missing_msbs, b.num_passes, b.lengths1, b.lengths2,
+        b.width, b.height, b.stride, sstr, lcup_b, scup_b, b.stripe_causal);
+    }
+
   }
 }
 
