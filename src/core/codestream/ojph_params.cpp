@@ -1436,9 +1436,14 @@ namespace ojph {
           delta_b = delta_ref / (w_g * w_b * G_c);
         }
 
+        // The exponent has 5 bits in the marker segment (Table A.30 of
+        // ISO/IEC 15444-1), and the 32-bit codeblock path holds up to 30
+        // magnitude bits; a finer step, or a step of 0, becomes the finest
+        // step that fits, 2^-30
         int exp = 0, mantissa;
-        while (delta_b < 1.0f)
+        while (delta_b < 1.0f && exp < 30)
         { exp++; delta_b *= 2.0f; }
+        delta_b = ojph_max(delta_b, 1.0f);
         mantissa = (int)round(delta_b * (float)(1<<11)) - (1<<11);
         // with rounding, there is a risk that the mantissa becomes
         // equal to 1<<11
@@ -1450,7 +1455,7 @@ namespace ojph {
     //////////////////////////////////////////////////////////////////////////
     ui32 param_qcd::get_MAGB() const
     {
-      ui32 B = 0;
+      si32 B = 0;
 
       const param_qcd *p = this;
       while (p)
@@ -1462,15 +1467,17 @@ namespace ojph {
         int irrev = p->Sqcd & 0x1F;
         if (irrev == 0) //reversible
           for (ui32 i = 0; i < p->num_subbands; ++i) {
-            ui32 t = p->decode_SPqcd(p->SPqcd.u8[i]);
-            t += p->get_num_guard_bits() - 1u;
+            si32 t = p->decode_SPqcd(p->SPqcd.u8[i]);
+            t += (si32)p->get_num_guard_bits() - 1;
             B = ojph_max(B, t);
           }
         else if (irrev == 2) //scalar expounded
           for (ui32 i = 0; i < p->num_subbands; ++i)
           {
             ui32 nb = num_decomps - (i ? (i - 1) / 3 : 0); //decompsition level
-            ui32 t = (p->SPqcd.u16[i] >> 11) + p->get_num_guard_bits() - nb;
+            // negative where the exponent is smaller than the level
+            si32 t = (p->SPqcd.u16[i] >> 11)
+              + (si32)p->get_num_guard_bits() - (si32)nb;
             B = ojph_max(B, t);
           }
         else
@@ -1479,7 +1486,7 @@ namespace ojph {
         p = p->next;
       }
 
-      return B;
+      return (ui32)B;
     }
 
     //////////////////////////////////////////////////////////////////////////
