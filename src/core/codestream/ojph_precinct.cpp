@@ -136,21 +136,25 @@ namespace ojph {
         {
           ui32 height = (cb_idxs[s].siz.h + (1<<lev) - 1) >> lev;
           ui32 width = (cb_idxs[s].siz.w + (1<<lev) - 1) >> lev;
+          ui32 child_width =
+            (cb_idxs[s].siz.w + (1<<(lev-1)) - 1) >> (lev-1);
           for (ui32 y = 0; y < height; ++y)
           {
             for (ui32 x = 0; x < width; ++x)
             {
+              // the last column of an odd width has no right child
+              ui32 right = ojph_min((x<<1) + 1, child_width - 1);
               ui8 t1, t2;
               t1 = ojph_min(*inc_tag.get(x<<1, y<<1, lev-1),
-                            *inc_tag.get((x<<1) + 1, y<<1, lev-1));
+                            *inc_tag.get(right, y<<1, lev-1));
               t2 = ojph_min(*inc_tag.get(x<<1, (y<<1) + 1, lev-1),
-                            *inc_tag.get((x<<1) + 1, (y<<1) + 1, lev-1));
+                            *inc_tag.get(right, (y<<1) + 1, lev-1));
               *inc_tag.get(x, y, lev) = ojph_min(t1, t2);
               *inc_tag_flags.get(x, y, lev) = 0;
               t1 = ojph_min(*mmsb_tag.get(x<<1, y<<1, lev-1),
-                            *mmsb_tag.get((x<<1) + 1, y<<1, lev-1));
+                            *mmsb_tag.get(right, y<<1, lev-1));
               t2 = ojph_min(*mmsb_tag.get(x<<1, (y<<1) + 1, lev-1),
-                            *mmsb_tag.get((x<<1) + 1, (y<<1) + 1, lev-1));
+                            *mmsb_tag.get(right, (y<<1) + 1, lev-1));
               *mmsb_tag.get(x, y, lev) = ojph_min(t1, t2);
               *mmsb_tag_flags.get(x, y, lev) = 0;
             }
