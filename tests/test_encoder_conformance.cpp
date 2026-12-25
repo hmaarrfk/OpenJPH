@@ -126,3 +126,60 @@ TEST(TestEncoderConformance, TagTreeNodeIsTheMinimumOfItsChildren) {
     "1100000001"  // its zero bit-planes: 0 at the top and left nodes, then 7
   );
 }
+
+///////////////////////////////////////////////////////////////////////////////
+// The exponent of a step size has 5 bits (ISO/IEC 15444-1, Table A.30), and
+// Ccap15 must bound the magnitudes of every subband (ISO/IEC 15444-15, A.3.7
+// and 8.7.3).
+TEST(TestEncoderConformance, FineStepSizesFitTheMarkerSegments) {
+  const ojph::ui32 width = 64, height = 64;
+  std::vector<ojph::si32> image((size_t)width * height);
+  for (size_t i = 0; i < image.size(); ++i)
+    image[i] = (ojph::si32)(((i * 2654435761u) >> 16) & 0xFFFF);
+
+  struct { ojph::ui32 num_decomps; float qstep; } cases[] = {
+    { 13, 1.0f / 65536.0f }, { 14, 1.0f / 65536.0f }, { 17, 1.0f / 65536.0f },
+    { 32, 1.0f / 65536.0f }, { 5, 1e-9f }, { 5, 0.0f }
+  };
+  for (const auto& c : cases)
+  {
+    SCOPED_TRACE(testing::Message() << c.num_decomps << " decompositions, step "
+                                    << c.qstep);
+    bytes data = encode(image, width, height, 16, c.num_decomps, c.qstep);
+
+    ojph::si32 P = data[find_marker(data, 0xFF50) + 9] & 0x1F;
+    ojph::si32 B = P == 0 ? 8 : P < 20 ? P + 8 : P < 31 ? 4 * (P - 19) + 27 : 74;
+    size_t qcd = find_marker(data, 0xFF5C);
+    ojph::si32 guard_bits = data[qcd + 4] >> 5;
+    ojph::si32 previous = 32;
+    for (ojph::ui32 s = 0; s < 1 + 3 * c.num_decomps; ++s)
+    {
+      ojph::si32 exponent = (ojph::si32)read_u16(data, qcd + 5 + 2 * s) >> 11;
+      ojph::si32 level = (ojph::si32)(c.num_decomps - (s ? (s - 1) / 3 : 0));
+      EXPECT_LE(exponent + guard_bits - 1, std::min(31, B + level - 1))
+        << "subband " << s;
+      if (s % 3 == 0) // LL, then HH of each level: coarser and coarser steps
+      {
+        EXPECT_LE(exponent, previous) << "subband " << s;
+        previous = exponent;
+      }
+    }
+
+    ojph::mem_infile infile;
+    infile.open(data.data(), data.size());
+    ojph::codestream codestream;
+    codestream.read_headers(&infile);
+    codestream.create();
+    ojph::si32 largest_error = 0;
+    for (ojph::ui32 y = 0; y < height; ++y)
+    {
+      ojph::ui32 comp;
+      ojph::line_buf* line = codestream.pull(comp);
+      for (ojph::ui32 x = 0; x < width; ++x)
+        largest_error = std::max(largest_error,
+          std::abs(line->i32[x] - image[(size_t)y * width + x]));
+    }
+    codestream.close();
+    EXPECT_LE(largest_error, 1);
+  }
+}
