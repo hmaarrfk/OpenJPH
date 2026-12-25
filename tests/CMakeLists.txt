@@ -100,6 +100,18 @@ target_link_libraries(
   GTest::gtest_main
 )
 
+# configure encoder conformance tests
+add_executable(
+  test_encoder_conformance
+  test_encoder_conformance.cpp
+)
+
+target_link_libraries(
+  test_encoder_conformance
+  ojph
+  GTest::gtest_main
+)
+
 include(GoogleTest)
 gtest_add_tests(TARGET test_executables)
 gtest_add_tests(TARGET test_mixed_coc)
@@ -107,6 +119,7 @@ gtest_add_tests(TARGET test_rev13)
 gtest_add_tests(TARGET test_rev12)
 gtest_add_tests(TARGET test_pull_into)
 gtest_add_tests(TARGET test_sample_range)
+gtest_add_tests(TARGET test_encoder_conformance)
 
 # The "\$(Configuration)" paths below are Visual Studio generator syntax;
 # an MSVC-family compiler driven by a single-config generator (cl or
